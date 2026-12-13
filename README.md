@@ -19,6 +19,11 @@ make                              # must end with ROUNDTRIP_OK
 make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 ```
 
+## What's in v0.3.1
+- Fix: settings now survive a reboot (the settings sector is erased when it holds an older record, every save is read back). Edits save immediately on MENU.
+- DEV TOOLS: NOR viewer, UART dump (`make uart-dump`), UART monitor, baud rate, RF register viewer, key tester, battery ADC, settings reset, reboot.
+- App is about 60 of 61.4 KB: flash is now full; new features need the NOR overlay slots.
+
 ## What's in v0.3.0
 - **Channel memory (stock layout, 1000 slots at NOR 0x0000):** your existing channels show up as-is. V/M switches VFO/channel mode per side, UP/DOWN steps through programmed channels, digits jump to a channel number. CHANNEL in the menu lists them, stores the active VFO to the first free slot, and deletes (`*` twice). Unknown stock fields are preserved on write.
 - **More stock features:** CTCSS/DCS RX and TX tones, repeater shift and offset, VFO/channel scan, FM broadcast radio with 4 presets and seek, DTMF sending, stopwatch, spectrum view, NOR hex viewer.
@@ -42,6 +47,7 @@ make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 | `make ping PORT=/dev/ttyUSB0` | Bootloader handshake only (radio in flash mode) |
 | `make flash PORT=…` | Flash `build/marex-5rh.BF` (or `BF=<file>`) through the stock bootloader |
 | `make cps-ping` / `make dump-cal` / `make dump-nor` | These talk to the CFW's programming mode: handshake, calibration dump, 2-pass full NOR dump |
+| `make uart-dump PORT=… UART_BAUD=…` | Receive a DEV TOOLS UART dump into `dumps/uart_dump.bin` |
 | `make preview` | Render all UI screens to PNG on the PC |
 | `tools/unbf.py` | Decrypt vendor .BF files |
 | `python3 tools/channels.py dumps/nor_a.bin` | List the channels stored in a NOR dump |

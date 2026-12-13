@@ -1464,7 +1464,7 @@ impl<'a> Fd6818<'a> {
     }
 
     /// read 16bit reg
-    fn read_reg(&mut self, syst: &mut SYST, addr: u8) -> u16 {
+    pub(crate) fn read_reg(&mut self, syst: &mut SYST, addr: u8) -> u16 {
         board::set_fd6818_scn(self.gpioc, false);
         delay::us(syst, BIT_DELAY_US);
         self.write_bits(syst, addr | 0x80);

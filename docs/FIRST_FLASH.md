@@ -1,4 +1,4 @@
-# Flash and test Marex v0.3.0
+# Flash and test Marex v0.3.1
 
 Before you start, make sure **your NOR dumps (`cal_F000.bin`, `nor_a.bin`) are safe off the server.** This firmware never writes 0xF000–0xFFFF (the driver blocks it). It writes only its own settings record (0x9000), the channel sectors (0x0000–0x7FFF) when you store or delete a channel, and the scratch sector 0xD000.
 
@@ -29,8 +29,25 @@ v0.3 uses a new settings record (`MRX2`), so the Marex settings reset to default
 - **DISPLAY:** backlight colour (the 8 design swatches: grey, green, amber, orange, blue, ice, unlit, blue negative), RX view, status bar, light time.
 - **FM:** UP/DOWN 0.1 MHz, `*`/`#` seek, 1-4 presets, MENU next preset, hold 0 saves the preset. EXIT returns to the radio.
 - **WEATHER:** NOAA WX1-7. **DTMF:** type digits, MENU transmits them. **TIMER:** stopwatch with laps.
-- **INFO**, **DEV** (NOR hex viewer, read only), **TORCH**, **SPECTRUM** (40 bins around the active frequency, `*`/`#` span, MENU tunes to the peak).
+- **INFO**, **DEV** (see DEV TOOLS below), **TORCH**, **SPECTRUM** (40 bins around the active frequency, `*`/`#` span, MENU tunes to the peak).
 - **COPY** still shows `NOT YET`.
+
+## Settings persistence (fixed in v0.3.1)
+Settings are saved right away when you confirm an edit with MENU (other changes 3 s later, and on power-off). If the settings sector holds an older record, it is erased and rewritten, then read back to verify. Test: change the backlight colour, power off, power on.
+
+## DEV TOOLS (MENU > DEV)
+| Row | What |
+|---|---|
+| NOR viewer | hex view of the 2 MB flash, read only |
+| Dump area | CAL 4K, SETTINGS, CHANNELS, VFO+DTMF, FULL 2MB |
+| UART dump | streams the area over the K-cable. Start `make uart-dump PORT=/dev/ttyUSB0 UART_BAUD=115200` on the PC **first**, then press MENU here. EXIT stops |
+| UART monitor | shows incoming bytes (ASCII + hex), MENU clears. PTT is ignored while it is open |
+| Baud rate | 9600 to 460800 for dump and monitor. Back to 115200 when you leave DEV, so the PC link keeps working |
+| RF registers | FD6818B register reads, UP/DOWN and `*`/`#` move, MENU re-reads |
+| Last key | key tester: name + P(ress)/S(ingle)/L(ong)/R(epeat) |
+| Reset settings | MENU twice: erases only the Marex settings sector 0x9000 and reboots. Channels and calibration are untouched |
+| Battery ADC | raw reading |
+| Reboot | saves and restarts |
 
 ## TX test (antenna or dummy load, LOW power, short press)
 - Allowed only in 144–146 and 430–440 MHz and only with PA calibration. Time-out 180 s.

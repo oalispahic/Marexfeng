@@ -145,7 +145,7 @@ dependencies = [
 
 [[package]]
 name = "marex-5rh"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "at32f421-pac",
  "cortex-m",

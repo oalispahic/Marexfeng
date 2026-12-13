@@ -8,7 +8,7 @@ use crate::ui::{
 
 const SIDES: [&str; 2] = ["A", "B"];
 
-fn hex8(b: &mut Buf<12>, v: u8) {
+pub(super) fn hex8<const N: usize>(b: &mut Buf<N>, v: u8) {
     const H: &[u8; 16] = b"0123456789ABCDEF";
     b.ch(H[(v >> 4) as usize]).ch(H[(v & 15) as usize]);
 }
@@ -123,6 +123,9 @@ impl Src for App<'_> {
                 }
             }
             Screen::List(ListKind::Nor) => ["JUMP", "*/# PAGE", "BACK"],
+            Screen::List(ListKind::Dev) => ["SELECT", "UP/DN", "BACK"],
+            Screen::List(ListKind::Uart) => ["CLEAR", "", "BACK"],
+            Screen::List(ListKind::Regs) => ["READ", "*/# PAGE", "BACK"],
             Screen::List(_) => ["EDIT", "UP/DN", "BACK"],
             Screen::Edit(_) => ["SAVE", "CHANGE", "CANCEL"],
             Screen::Scan => [if self.scan_paused { "RESUME" } else { "PAUSE" }, "DIRECTION", "STOP"],
@@ -216,6 +219,12 @@ impl Src for App<'_> {
             ListKind::Weather => ("WEATHER", 24, self.list_idx),
             ListKind::Info => ("INFO", 0, NO_CUR),
             ListKind::Channels => ("CHANNELS", 24, self.list_idx),
+            ListKind::Dev => ("DEV TOOLS", 16, self.list_idx),
+            ListKind::Uart => {
+                right.u(self.dev.rx_n, 1).s("B");
+                ("UART RX", 0, NO_CUR)
+            }
+            ListKind::Regs => ("RF REGS", 0, NO_CUR),
             ListKind::Nor => {
                 right.s("@");
                 let a = self.nor_addr;
@@ -295,6 +304,7 @@ impl Src for App<'_> {
                     r.val.u(c.rx_hz / 1_000_000, 3).ch(b'.').u((c.rx_hz / 1000) % 1000, 3);
                 }
             }
+            k @ (ListKind::Dev | ListKind::Uart | ListKind::Regs) => self.dev_row(k, i, &mut r),
             ListKind::Nor => {
                 let a = self.nor_addr + i as u32 * NOR_ROW;
                 let mut l: Buf<12> = Buf::new();

@@ -788,6 +788,11 @@ impl<'a> Radio<'a> {
         self.rf_sleep(syst);
     }
 
+    /// Raw FD6818B register read (DEV TOOLS).
+    pub fn read_rf_reg(&mut self, syst: &mut SYST, addr: u8) -> u16 {
+        self.fd6818.read_reg(syst, addr)
+    }
+
     pub fn rssi(&mut self, syst: &mut SYST) -> u16 {
         self.fd6818.get_rssi(syst)
     }

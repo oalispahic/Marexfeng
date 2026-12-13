@@ -103,27 +103,42 @@ impl<const PAYLOAD_LEN: usize> WearLeveledRegion<PAYLOAD_LEN> {
         self.read_slot(flash, index)
     }
 
+    fn is_blank(&self, flash: &mut NorFlash, index: u32) -> bool {
+        let mut b = [0u8; 16];
+        let mut addr = self.slot_addr(index);
+        let end = addr + Self::SLOT_SIZE;
+        while addr < end {
+            let n = ((end - addr) as usize).min(16);
+            flash.read_bytes(addr, &mut b[..n]);
+            if b[..n].iter().any(|&x| x != 0xFF) {
+                return false;
+            }
+            addr += n as u32;
+        }
+        true
+    }
+
+    /// Append a new copy. Falls back to erase + slot 0 whenever the sector
+    /// holds anything we did not write ourselves (an older record layout,
+    /// stock data, a torn write), and verifies the result by reading back.
     pub fn save(&self, flash: &mut NorFlash, payload: &[u8; PAYLOAD_LEN]) {
         let index = self.find_free_slot(flash);
         let max_slots = self.max_slots();
+        let current_ok = index < max_slots && self.read_slot(flash, index).is_some();
 
-        if index < max_slots
-            && self.read_slot(flash, index).as_ref() == Some(payload)
-        {
+        if current_ok && self.read_slot(flash, index).as_ref() == Some(payload) {
             return;
         }
 
-        let has_room =
-            matches!(index.checked_add(1), Some(next) if next < max_slots);
-        if has_room {
-            self.write_slot(flash, index + 1, payload);
-
-            let marker_byte = index / 8;
-            let bit = (index % 8) as usize;
-            flash.write_bytes(self.base_addr + marker_byte, &[CLEAR_MASK[bit]]);
-        } else {
-            flash.erase_sector(self.base_addr);
-            self.write_slot(flash, 0, payload);
+        let next = index.wrapping_add(1);
+        if current_ok && next < max_slots && self.is_blank(flash, next) {
+            self.write_slot(flash, next, payload);
+            flash.write_bytes(self.base_addr + index / 8, &[CLEAR_MASK[(index % 8) as usize]]);
+            if self.load(flash).as_ref() == Some(payload) {
+                return;
+            }
         }
+        flash.erase_sector(self.base_addr);
+        self.write_slot(flash, 0, payload);
     }
 }

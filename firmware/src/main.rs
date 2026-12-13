@@ -240,7 +240,8 @@ fn main() -> ! {
             }
         }
 
-        if cps_handshake.poll() {
+        app.poll_dev();
+        if !app.uart_busy() && cps_handshake.poll() {
             app.prepare_for_pc(&mut cp.SYST);
             ui::draw_pc_link(display.as_draw_target(), app.settings.theme);
             let cal = app.cal_mut();

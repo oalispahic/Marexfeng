@@ -17,6 +17,7 @@ use crate::hal::uptime;
 use crate::settings::{RxDisplay, Settings, StatusInfo, OFFSETS_KHZ, STEPS_HZ};
 use crate::ui;
 
+mod dev;
 mod view;
 
 /// EU (IARU R1) amateur allocations this radio can reach. TX is refused
@@ -58,6 +59,9 @@ pub enum ListKind {
     Info,
     Channels,
     Nor,
+    Dev,
+    Uart,
+    Regs,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -326,7 +330,7 @@ fn subaudio(code: u16) -> SubAudio {
     }
 }
 
-fn now_ms() -> u32 {
+pub(crate) fn now_ms() -> u32 {
     uptime::now32() / 10
 }
 
@@ -383,6 +387,7 @@ pub struct App<'a> {
     pub nor_addr: u32,
     pub nor_rows: [[u8; NOR_ROW as usize]; 7],
     nor_mark: u8,
+    dev: dev::Dev,
 
     // scan
     pub scan_up: bool,
@@ -471,6 +476,7 @@ impl<'a> App<'a> {
             nor_addr: 0,
             nor_rows: [[0xFF; NOR_ROW as usize]; 7],
             nor_mark: 0,
+            dev: dev::Dev::new(),
             scan_up: true,
             scan_paused: false,
             scan_hold_until: 0,
@@ -634,6 +640,10 @@ impl<'a> App<'a> {
     fn sample_battery(&mut self) {
         self.batt[self.batt_idx] = self.radio.read_battery_raw();
         self.batt_idx = (self.batt_idx + 1) % self.batt.len();
+    }
+
+    pub fn batt_raw(&self) -> u16 {
+        (self.batt.iter().map(|&v| v as u32).sum::<u32>() / self.batt.len() as u32) as u16
     }
 
     pub fn battery_cv(&self) -> u32 {
@@ -849,6 +859,9 @@ impl<'a> App<'a> {
     }
 
     pub fn poll_ptt(&mut self, syst: &mut SYST) {
+        if self.uart_busy() {
+            return;
+        }
         match self.radio.poll_ptt() {
             Some(true) => {
                 self.last_activity_ms = now_ms();
@@ -1091,7 +1104,8 @@ impl<'a> App<'a> {
             ListKind::Weather => WX_FREQS.len() as u16,
             ListKind::Info => INFO_ROWS,
             ListKind::Channels => self.index.count + 1,
-            ListKind::Nor => 7,
+            ListKind::Nor | ListKind::Uart | ListKind::Regs => 7,
+            ListKind::Dev => dev::DEV_ROWS,
         }
     }
 
@@ -1158,7 +1172,7 @@ impl<'a> App<'a> {
             item::DTMF => self.screen = Screen::Dtmf,
             item::TIMER => self.screen = Screen::Timer,
             item::INFO => self.open_list(ListKind::Info, 0),
-            item::DEV => self.open_list(ListKind::Nor, 0),
+            item::DEV => self.open_dev(0),
             item::TORCH => {
                 self.toggle_torch();
                 self.flash_msg(if self.torch { "TORCH ON" } else { "TORCH OFF" });
@@ -1187,6 +1201,7 @@ impl<'a> App<'a> {
             _ => None,
         };
 
+        self.note_key(ev.key, ev.kind as u8);
         if self.locked {
             if ev.key == KeyId::Pound && ev.kind == Long {
                 self.locked = false;
@@ -1284,6 +1299,9 @@ impl<'a> App<'a> {
                 match ev.key {
                     KeyId::Menu => {
                         self.set_setting(syst, it, self.edit_val);
+                        // Confirmed edits are written now, not 3 s later.
+                        self.settings.save(&mut self.cal.nor);
+                        self.save_due_ms = None;
                         self.screen = Screen::List(k);
                     }
                     KeyId::Exit => self.screen = Screen::List(k),
@@ -1474,6 +1492,9 @@ impl<'a> App<'a> {
     }
 
     fn key_list(&mut self, syst: &mut SYST, k: ListKind, key: KeyId, nav: bool, up: bool, single: bool) {
+        if self.key_dev(syst, k, key, nav, up, single) {
+            return;
+        }
         let n = self.list_len(k);
         if k == ListKind::Nor {
             if nav {
@@ -1491,7 +1512,7 @@ impl<'a> App<'a> {
                     self.nor_mark = (self.nor_mark + 1) % NOR_MARKS.len() as u8;
                     self.nor_addr = NOR_MARKS[self.nor_mark as usize];
                 }
-                KeyId::Exit => self.screen = Screen::Menu,
+                KeyId::Exit => self.open_dev(0),
                 _ => {}
             }
             self.refresh_rows();

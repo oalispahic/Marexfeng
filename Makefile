@@ -17,7 +17,7 @@ WRAP := tools/wrap/uv5rm-wrap-tool
 APP_MAX := 61440
 BF   ?= $(OUT)/$(NAME).BF
 
-.PHONY: preview all setup ping cps-ping flash dump-cal dump-nor clean FORCE
+.PHONY: preview all setup ping cps-ping flash dump-cal dump-nor clean FORCE uart-dump
 all: $(OUT)/$(NAME).BF
 
 setup: $(WRAP)
@@ -54,6 +54,12 @@ flash: $(BF)
 dump-cal:
 	@mkdir -p dumps
 	$(PY) tools/dump_nor.py tools $(PORT) dumps/cal_F000.bin --start 0xF000 --len 0x1000
+
+# Receive DEV TOOLS > UART dump (start this, then select it on the radio).
+UART_BAUD ?= 115200
+uart-dump:
+	@mkdir -p dumps
+	$(PY) tools/uart_dump.py $(PORT) dumps/uart_dump.bin --baud $(UART_BAUD)
 
 dump-nor:
 	@mkdir -p dumps
