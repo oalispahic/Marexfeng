@@ -186,7 +186,7 @@ impl Src for App<'_> {
             None => {
                 let hz = self.settings.vfo[i];
                 name.s(band_name(hz));
-                mode.s("VFO");
+                mode.s(if super::is_air(hz) { "VFO AM" } else { "VFO" });
                 if self.settings.tx_tone != 0 {
                     channels::tone_label(channels::tone_code(self.settings.tx_tone), &mut tone);
                 }

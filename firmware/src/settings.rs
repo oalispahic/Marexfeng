@@ -59,6 +59,8 @@ pub struct Settings {
     pub beep: bool,
     /// ADC raw reading that corresponds to 7.60 V.
     pub battery_cal_raw: u16,
+    /// TX band lock (device::radio::BandLock::from_u8), 0 = CE HAM.
+    pub tx_lock: u8,
 }
 
 impl Settings {
@@ -83,6 +85,7 @@ impl Settings {
         backlight_s: 15,
         beep: true,
         battery_cal_raw: 2537,
+        tx_lock: 0,
     };
 
     pub fn freq(&self) -> u32 {
@@ -128,6 +131,7 @@ impl Settings {
         for i in 0..4 {
             b[35 + 2 * i..37 + 2 * i].copy_from_slice(&self.fm_presets[i].to_le_bytes());
         }
+        b[43] = self.tx_lock;
         b
     }
 
@@ -181,6 +185,7 @@ impl Settings {
             rx_display: if b[13] == 1 { RxDisplay::FullScreen } else { RxDisplay::RssiBar },
             backlight_s: b[14],
             beep: b[15] != 0,
+            tx_lock: if b[43] < 10 { b[43] } else { 0 },
             battery_cal_raw: if cal == 0 || cal == 0xFFFF { d.battery_cal_raw } else { cal },
         })
     }

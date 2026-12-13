@@ -19,6 +19,12 @@ make                              # must end with ROUNDTRIP_OK
 make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 ```
 
+## What's in v0.3.2
+- **RX range opened up** to the FD6818B's synthesizer: 18-560 MHz and 740-1000 MHz. **Airband 108-137 MHz is received in AM** automatically ("AIR", "VFO AM"); BAND now cycles 118.000 / 145.500 / 223.500 / 433.500.
+- **TX band** setting (RADIO > TX band): CE HAM (default, 144-146 / 430-440), FCC, GB, 400-430, 400-438, PMR446, GMRS/FRS, CA, ALL LOCK, UNLOCK. Airband never transmits. TX outside the PA calibration table is still refused.
+- Fix: changing TX power on a channel (RADIO > TX power or `#` on Home) now updates and saves that channel.
+- App: 61,000 of 61,440 bytes. **Flash is full.**
+
 ## What's in v0.3.1
 - Fix: settings now survive a reboot (the settings sector is erased when it holds an older record, every save is read back). Edits save immediately on MENU.
 - DEV TOOLS: NOR viewer, UART dump (`make uart-dump`), UART monitor, baud rate, RF register viewer, key tester, battery ADC, settings reset, reboot.

@@ -10,7 +10,8 @@ use crate::channels::{self, Channel, Index};
 use crate::device::flashlight::Flashlight;
 use crate::device::fm_radio::FmRadio;
 use crate::device::keypad::{KeyEvent, KeyEventKind, KeyId, Keypad};
-use crate::device::radio::{FreqRange, FreqRanges, Power, Radio};
+use crate::device::radio::{BandLock, FreqRange, Power, Radio};
+use crate::drivers::fd6818b::Modulation;
 use crate::drivers::fd6818b::SubAudio;
 use crate::fmt::Buf;
 use crate::hal::uptime;
@@ -22,16 +23,24 @@ mod view;
 
 /// EU (IARU R1) amateur allocations this radio can reach. TX is refused
 /// anywhere else.
-const TX_BANDS: [FreqRange; 2] = [
-    FreqRange { low_hz: 144_000_000, high_hz: 146_000_000 },
-    FreqRange { low_hz: 430_000_000, high_hz: 440_000_000 },
-];
-/// RX tuning windows (FM only).
-const RX_BANDS: [FreqRange; 3] = [
-    FreqRange { low_hz: 136_000_000, high_hz: 174_000_000 },
-    FreqRange { low_hz: 220_000_000, high_hz: 260_000_000 },
+/// RX windows (FD6818B synthesizer 16-560 / 740-1120 MHz). Sensitivity
+/// outside the VHF/UHF filters is lower but usable. Scan wraps per window.
+const RX_BANDS: [FreqRange; 8] = [
+    FreqRange { low_hz: 18_000_000, high_hz: 107_999_999 },
+    FreqRange { low_hz: 108_000_000, high_hz: 136_999_999 },
+    FreqRange { low_hz: 137_000_000, high_hz: 174_000_000 },
+    FreqRange { low_hz: 174_000_001, high_hz: 349_999_999 },
+    FreqRange { low_hz: 350_000_000, high_hz: 399_999_999 },
     FreqRange { low_hz: 400_000_000, high_hz: 520_000_000 },
+    FreqRange { low_hz: 520_000_001, high_hz: 560_000_000 },
+    FreqRange { low_hz: 740_000_000, high_hz: 1_000_000_000 },
 ];
+
+/// Airband: received in AM, never transmitted (enter_tx refuses non-FM).
+pub fn is_air(hz: u32) -> bool {
+    (108_000_000..137_000_000).contains(&hz)
+}
+
 const TOT_MS: u32 = 180_000;
 const SAVE_DELAY_MS: u32 = 3_000;
 const MSG_MS: u32 = 1_500;
@@ -46,7 +55,7 @@ pub const WX_FREQS: [u32; 7] = [
 ];
 pub const BACKLIGHT_CHOICES: [u8; 6] = [0, 5, 10, 15, 30, 60];
 /// BAND key presets (design: 145.5 / 223.5 / 433.5).
-const BAND_PRESETS: [u32; 3] = [145_500_000, 223_500_000, 433_500_000];
+const BAND_PRESETS: [u32; 4] = [118_000_000, 145_500_000, 223_500_000, 433_500_000];
 /// NOR viewer bookmarks (MENU cycles): channels, VFO, settings, cal, logo.
 const NOR_MARKS: [u32; 5] = [0x0000, 0x8000, 0x9000, 0xF000, 0xC_0000];
 const NOR_ROW: u32 = 4;
@@ -105,6 +114,7 @@ pub enum Setting {
     TxTone,
     Shift,
     Offset,
+    TxLock,
     Beep,
     Theme,
     RxView,
@@ -112,7 +122,7 @@ pub enum Setting {
     Backlight,
 }
 
-const RADIO_SET: [Setting; 9] = [
+const RADIO_SET: [Setting; 10] = [
     Setting::Squelch,
     Setting::Step,
     Setting::Power,
@@ -121,6 +131,7 @@ const RADIO_SET: [Setting; 9] = [
     Setting::TxTone,
     Setting::Shift,
     Setting::Offset,
+    Setting::TxLock,
     Setting::Beep,
 ];
 const DISPLAY_SET: [Setting; 4] =
@@ -139,6 +150,7 @@ impl Setting {
             Setting::TxTone => "T-TONE",
             Setting::Shift => "SFT-D",
             Setting::Offset => "OFFSET",
+            Setting::TxLock => "TX BAND",
             Setting::Beep => "BEEP",
             Setting::Theme => "THEME",
             Setting::RxView => "RX-VW",
@@ -158,6 +170,7 @@ impl Setting {
             Setting::TxTone => "TX tone",
             Setting::Shift => "Shift",
             Setting::Offset => "Offset",
+            Setting::TxLock => "TX band",
             Setting::Beep => "Key beep",
             Setting::Theme => "Backlight",
             Setting::RxView => "RX view",
@@ -177,6 +190,7 @@ impl Setting {
             Setting::TxTone => "TX CTCSS / DCS",
             Setting::Shift => "Shift direction",
             Setting::Offset => "Offset",
+            Setting::TxLock => "TX band",
             Setting::Beep => "Key beep",
             Setting::Theme => "Backlight colour",
             Setting::RxView => "RX view",
@@ -195,6 +209,7 @@ impl Setting {
             Setting::TxTone => "Sub-tone sent on transmit (VFO)",
             Setting::Shift => "Repeater offset direction (VFO)",
             Setting::Offset => "Repeater shift in MHz",
+            Setting::TxLock => "Where TX is allowed. Air is RX only",
             Setting::Beep => "Tone on every key press",
             Setting::Theme => "Screen tint, like an LCD backlight",
             Setting::RxView => "S-meter bar on Home, or a full screen",
@@ -211,6 +226,7 @@ impl Setting {
             Setting::RxTone | Setting::TxTone => channels::TONE_CHOICES,
             Setting::Shift => 3,
             Setting::Offset => OFFSETS_KHZ.len() as u8,
+            Setting::TxLock => 10,
             Setting::Theme => ui::theme::THEMES.len() as u8,
             Setting::Backlight => BACKLIGHT_CHOICES.len() as u8,
             _ => 2,
@@ -239,6 +255,9 @@ impl Setting {
             Setting::Offset => {
                 let k = OFFSETS_KHZ[v % OFFSETS_KHZ.len()];
                 b.u(k / 1000, 1).ch(b'.').u(k % 1000, 3);
+            }
+            Setting::TxLock => {
+                b.s(BandLock::from_u8(v as u8).label());
             }
             Setting::Beep => {
                 b.s(["OFF", "ON"][v % 2]);
@@ -269,11 +288,15 @@ fn settings_of(k: ListKind) -> &'static [Setting] {
 
 pub fn band_name(hz: u32) -> &'static str {
     match hz {
+        108_000_000..=136_999_999 => "AIR",
         144_000_000..=146_000_000 => "2M",
         162_400_000..=162_550_000 => "WEATHER",
         156_000_000..=162_399_999 => "MARINE",
         136_000_000..=174_000_000 => "VHF",
         220_000_000..=260_000_000 => "1.25M",
+        0..=107_999_999 => "LOW",
+        174_000_001..=399_999_999 => "VHF HI",
+        740_000_000..=1_120_000_000 => "900",
         430_000_000..=440_000_000 => "70CM",
         446_000_000..=446_200_000 => "PMR",
         _ => "UHF",
@@ -388,6 +411,7 @@ pub struct App<'a> {
     pub nor_rows: [[u8; NOR_ROW as usize]; 7],
     nor_mark: u8,
     dev: dev::Dev,
+    am: bool,
 
     // scan
     pub scan_up: bool,
@@ -477,6 +501,7 @@ impl<'a> App<'a> {
             nor_rows: [[0xFF; NOR_ROW as usize]; 7],
             nor_mark: 0,
             dev: dev::Dev::new(),
+            am: false,
             scan_up: true,
             scan_paused: false,
             scan_hold_until: 0,
@@ -517,7 +542,7 @@ impl<'a> App<'a> {
     }
 
     pub fn start(&mut self, syst: &mut SYST) {
-        self.radio.set_tx_allowed(FreqRanges::from_slice(&TX_BANDS));
+        self.radio.set_tx_allowed(BandLock::from_u8(self.settings.tx_lock).tx_ranges());
         self.radio.set_beeps_enabled(self.settings.beep);
         self.radio.set_sql_level(syst, self.settings.squelch);
         self.index.scan(&mut self.cal.nor);
@@ -597,12 +622,18 @@ impl<'a> App<'a> {
         self.radio.set_wide_bandwidth(self.wide());
         self.radio.set_subaudio_rx(subaudio(rt));
         self.radio.set_subaudio_tx(subaudio(tt));
+        self.am = is_air(self.rx_hz());
+        self.radio.set_modulation(if self.am { Modulation::Am } else { Modulation::Fm });
         self.radio.enter_rx(syst);
         self.audio_open = false;
     }
 
     /// Fast retune of the RX frequency (VFO stepping, scan).
     fn retune(&mut self, syst: &mut SYST) {
+        if is_air(self.rx_hz()) != self.am {
+            self.apply_active(syst);
+            return;
+        }
         self.radio.set_tx_frequency(self.tx_hz());
         self.radio.retune_rx(syst, self.rx_hz(), self.wide());
     }
@@ -693,7 +724,8 @@ impl<'a> App<'a> {
         match it {
             Setting::Squelch => s.squelch,
             Setting::Step => s.step_idx,
-            Setting::Power => power_idx(s.power),
+            Setting::Power => self.tx_power_idx(),
+            Setting::TxLock => s.tx_lock,
             Setting::Bandwidth => s.wide as u8,
             Setting::RxTone => s.rx_tone,
             Setting::TxTone => s.tx_tone,
@@ -719,8 +751,20 @@ impl<'a> App<'a> {
             }
             Setting::Step => s.step_idx = v,
             Setting::Power => {
-                s.power = power_of(v);
-                self.radio.set_power(power_of(self.tx_power_idx()));
+                // Channel mode: the power belongs to the channel, so store it there.
+                let side = self.side();
+                if let Some(mut c) = self.ch[side] {
+                    c.power = 2 - v.min(2);
+                    channels::write(&mut self.cal.nor, self.settings.slot[side], &c);
+                    self.ch[side] = Some(c);
+                } else {
+                    self.settings.power = power_of(v);
+                }
+                self.radio.set_power(power_of(v));
+            }
+            Setting::TxLock => {
+                self.settings.tx_lock = v;
+                self.radio.set_tx_allowed(BandLock::from_u8(v).tx_ranges());
             }
             Setting::Bandwidth => s.wide = v == 1,
             Setting::RxTone => s.rx_tone = v,
@@ -897,7 +941,7 @@ impl<'a> App<'a> {
             _ => {}
         }
         let f = self.tx_hz();
-        if !TX_BANDS.iter().any(|r| r.contains(f)) {
+        if is_air(f) || !BandLock::from_u8(self.settings.tx_lock).tx_ranges().allows(f) {
             self.flash_msg("TX: OUT OF BAND");
             return;
         }
@@ -1458,12 +1502,8 @@ impl<'a> App<'a> {
         match key {
             KeyId::Menu => self.screen = Screen::Menu,
             KeyId::Pound => {
-                if self.active_ch().is_some() {
-                    self.flash_msg("POWER IS PER CHANNEL");
-                } else {
-                    let v = (power_idx(self.settings.power) + 1) % 3;
-                    self.set_setting(syst, Setting::Power, v);
-                }
+                let v = (self.tx_power_idx() + 1) % 3;
+                self.set_setting(syst, Setting::Power, v);
             }
             KeyId::Ab => {
                 self.settings.active ^= 1;
