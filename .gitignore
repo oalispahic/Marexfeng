@@ -1,0 +1,9 @@
+/target
+**/target/
+build/
+dumps/*.bin
+*.BF.r1.bin
+*.BF.r2.bin
+__pycache__/
+.venv/
+tools/wrap/uv5rm-wrap-tool
