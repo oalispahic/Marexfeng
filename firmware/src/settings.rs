@@ -28,7 +28,12 @@ pub enum RxDisplay {
 
 #[derive(Clone, Copy)]
 pub struct Settings {
-    pub freq_hz: u32,
+    /// VFO A and B frequencies.
+    pub vfo: [u32; 2],
+    /// Active VFO (0 = A, 1 = B).
+    pub active: u8,
+    /// Colour theme index (ui::theme::THEMES).
+    pub theme: u8,
     pub step_idx: u8,
     pub squelch: u8,
     pub power: Power,
@@ -44,7 +49,9 @@ pub struct Settings {
 
 impl Settings {
     pub const DEFAULT: Settings = Settings {
-        freq_hz: 145_500_000,
+        vfo: [145_500_000, 433_500_000],
+        active: 0,
+        theme: 0,
         step_idx: 3,
         squelch: 3,
         power: Power::Low,
@@ -56,6 +63,14 @@ impl Settings {
         battery_cal_raw: 2537,
     };
 
+    pub fn freq(&self) -> u32 {
+        self.vfo[(self.active & 1) as usize]
+    }
+
+    pub fn set_freq(&mut self, hz: u32) {
+        self.vfo[(self.active & 1) as usize] = hz;
+    }
+
     pub fn step_hz(&self) -> u32 {
         STEPS_HZ[(self.step_idx as usize).min(STEPS_HZ.len() - 1)]
     }
@@ -63,7 +78,7 @@ impl Settings {
     fn to_bytes(self) -> [u8; LEN] {
         let mut b = [0xFFu8; LEN];
         b[0..4].copy_from_slice(&MAGIC);
-        b[4..8].copy_from_slice(&self.freq_hz.to_le_bytes());
+        b[4..8].copy_from_slice(&self.vfo[0].to_le_bytes());
         b[8] = self.step_idx;
         b[9] = self.squelch;
         b[10] = match self.power {
@@ -77,6 +92,9 @@ impl Settings {
         b[14] = self.backlight_s;
         b[15] = self.beep as u8;
         b[16..18].copy_from_slice(&self.battery_cal_raw.to_le_bytes());
+        b[18..22].copy_from_slice(&self.vfo[1].to_le_bytes());
+        b[22] = self.active;
+        b[23] = self.theme;
         b
     }
 
@@ -86,8 +104,15 @@ impl Settings {
         }
         let d = Settings::DEFAULT;
         let cal = u16::from_le_bytes([b[16], b[17]]);
+        // v0.1 records end at byte 18; the rest reads as 0xFF -> defaults.
+        let fb = u32::from_le_bytes([b[18], b[19], b[20], b[21]]);
         Some(Settings {
-            freq_hz: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+            vfo: [
+                u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+                if fb == u32::MAX { d.vfo[1] } else { fb },
+            ],
+            active: if b[22] == 1 { 1 } else { 0 },
+            theme: if (b[23] as usize) < crate::ui::theme::THEMES.len() { b[23] } else { 0 },
             step_idx: if (b[8] as usize) < STEPS_HZ.len() { b[8] } else { d.step_idx },
             squelch: b[9].min(9),
             power: match b[10] {

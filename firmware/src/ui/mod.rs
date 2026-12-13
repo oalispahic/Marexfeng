@@ -1,404 +1,855 @@
-//! Monochrome UI (160x128): white on black, inverse bars for selection.
-//! Regions are redrawn only when what they show changes.
+//! Marex UI, drawn to match Omar's monochrome design (Screen.dc.html).
+//! The design canvas is 480x384 = 3x this 160x128 panel, so every design
+//! measurement is divided by 3 here.
+//!
+//! The UI only reads a `Src` (implemented by the app on the radio and by a
+//! mock in tools/ui-preview), so screens can be rendered on a PC.
+//!
+//! Redraw: each region is first "drawn" into a hashing target; it is only
+//! drawn to the panel when its hash changed since the last frame.
 
-use embedded_graphics::draw_target::DrawTarget;
-use embedded_graphics::mono_font::{
-    ascii::{FONT_10X20, FONT_6X10},
-    MonoFont, MonoTextStyleBuilder,
-};
+pub mod font;
+mod glyphs;
+mod icons;
+pub mod theme;
+
+use core::convert::Infallible;
+
+use embedded_graphics::pixelcolor::raw::RawU16;
 use embedded_graphics::pixelcolor::Rgb565;
 use embedded_graphics::prelude::*;
-use embedded_graphics::primitives::{PrimitiveStyle, Rectangle};
-use embedded_graphics::text::{Baseline, Text};
+use embedded_graphics::primitives::{
+    PrimitiveStyleBuilder, Rectangle, RoundedRectangle,
+};
 
-use crate::app::{App, MenuItem, Screen, BACKLIGHT_CHOICES, MENU, WX_FREQS};
-use crate::device::radio::Power;
 use crate::fmt::Buf;
-use crate::settings::StatusInfo;
+use font::{text, text_center, text_right};
+pub use glyphs::{BIG, SILK, VT};
+use theme::{palette, Palette};
 
 pub const W: i32 = 160;
 pub const H: i32 = 128;
-const BG: Rgb565 = Rgb565::BLACK;
-const FG: Rgb565 = Rgb565::WHITE;
-const STATUS_H: i32 = 12;
-const FOOTER_Y: i32 = 116;
-const MAIN_Y: i32 = STATUS_H + 1;
-const MAIN_H: i32 = FOOTER_Y - MAIN_Y - 1;
-const ROW_H: i32 = 12;
-const MENU_ROWS: i32 = 8;
+const STATUS_H: i32 = 12; // 36 px in the design, incl. 3 px rule
+const TITLE_Y: i32 = 14;
+const TITLE_H: i32 = 11;
+const FOOT_Y: i32 = 116; // rule; softkeys below
+const BODY_Y: i32 = TITLE_Y + TITLE_H; // first row under a title
 
-fn fill<D: DrawTarget<Color = Rgb565>>(d: &mut D, x: i32, y: i32, w: i32, h: i32, c: Rgb565) {
+// ---------------------------------------------------------------------------
+// What the UI needs from the app.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Home,
+    Menu,
+    List,
+    Edit,
+    Rx,
+    Tx,
+}
+
+pub struct Status {
+    /// Signal bars 0..=4.
+    pub sig: u8,
+    /// 0 = L, 1 = M, 2 = H.
+    pub power: u8,
+    pub monitor: bool,
+    pub torch: bool,
+    pub locked: bool,
+    /// 0..=4 battery segments.
+    pub batt: u8,
+    /// Voltage ("8.1V") or uptime ("1:02:03").
+    pub info: Buf<10>,
+}
+
+pub struct Vfo {
+    pub side: &'static str,
+    pub active: bool,
+    pub hz: u32,
+    /// Digits typed so far when entering a frequency on this side.
+    pub entry: Option<Buf<8>>,
+    pub name: &'static str,
+    pub mode: &'static str,
+    pub power: u8,
+    pub wide: bool,
+    pub step: &'static str,
+    /// Some(S-meter segments 0..=15) while receiving with the RSSI bar view.
+    pub meter: Option<u8>,
+}
+
+#[derive(Default)]
+pub struct Row {
+    pub num: Buf<4>,
+    pub label: Buf<20>,
+    pub val: Buf<12>,
+}
+
+pub struct ListInfo {
+    pub title: &'static str,
+    pub len: u8,
+    /// Selected row, or 0xFF for a read-only list.
+    pub cur: u8,
+    /// Width of the number column in pixels (0 = none).
+    pub num_w: u8,
+}
+
+pub struct EditInfo {
+    pub num: u8,
+    pub code: &'static str,
+    pub name: &'static str,
+    pub val: Buf<12>,
+    pub desc: &'static str,
+    pub n: u8,
+    pub cur: u8,
+}
+
+pub struct RxInfo {
+    pub side: &'static str,
+    pub hz: u32,
+    pub name: &'static str,
+    pub segs: u8,
+    pub dbm: i32,
+    pub monitor: bool,
+}
+
+pub struct TxInfo {
+    pub side: &'static str,
+    pub hz: u32,
+    pub name: &'static str,
+    pub power: u8,
+    pub elapsed_s: u32,
+    pub tot_s: u32,
+}
+
+pub trait Src {
+    fn theme(&self) -> u8;
+    fn page(&self) -> Page;
+    fn status(&self) -> Status;
+    fn softkeys(&self) -> [&'static str; 3];
+    fn toast(&self) -> Option<&'static str>;
+    fn vfo(&self, i: u8) -> Vfo;
+    fn menu_idx(&self) -> u8;
+    fn list(&self) -> ListInfo;
+    fn row(&self, i: u8) -> Row;
+    fn edit(&self) -> EditInfo;
+    fn rx(&self) -> RxInfo;
+    fn tx(&self) -> TxInfo;
+}
+
+/// Menu entries in the design's order (+ SPECTRUM, which Omar asked for).
+pub const MENU: [&str; 13] = [
+    "CHANNEL", "SCAN", "RADIO", "DISPLAY", "FM", "WEATHER", "COPY", "DTMF", "TIMER", "INFO", "DEV",
+    "TORCH", "SPECTRUM",
+];
+pub const MENU_PAGE: u8 = 6;
+
+// ---------------------------------------------------------------------------
+// Primitives.
+
+fn fill<D: DrawTarget<Color = Rgb565> + ?Sized>(d: &mut D, x: i32, y: i32, w: i32, h: i32, c: Rgb565) {
     if w > 0 && h > 0 {
-        Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32))
-            .into_styled(PrimitiveStyle::with_fill(c))
-            .draw(d)
-            .ok();
+        d.fill_solid(&Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)), c).ok();
     }
 }
 
-fn text<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, x: i32, y: i32, font: &MonoFont, inv: bool) {
-    let (fg, bg) = if inv { (BG, FG) } else { (FG, BG) };
-    let style = MonoTextStyleBuilder::new().font(font).text_color(fg).background_color(bg).build();
-    Text::with_baseline(s, Point::new(x, y), style, Baseline::Top).draw(d).ok();
+/// Rounded box with a 1 px border (the design's 3 px border, radius 6).
+fn rbox<D: DrawTarget<Color = Rgb565> + ?Sized>(
+    d: &mut D, x: i32, y: i32, w: i32, h: i32, r: u32, border: Option<Rgb565>, inside: Rgb565,
+) {
+    let mut st = PrimitiveStyleBuilder::new().fill_color(inside);
+    if let Some(b) = border {
+        st = st.stroke_color(b).stroke_width(1);
+    }
+    RoundedRectangle::with_equal_corners(
+        Rectangle::new(Point::new(x, y), Size::new(w as u32, h as u32)),
+        Size::new(r, r),
+    )
+    .into_styled(st.build())
+    .draw(&mut Fwd(d))
+    .ok();
 }
 
-fn small<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, x: i32, y: i32, inv: bool) {
-    text(d, s, x, y, &FONT_6X10, inv);
+/// 1-bit sprite, rows MSB-first, `w` <= 16.
+fn sprite<D: DrawTarget<Color = Rgb565> + ?Sized>(
+    d: &mut D, rows: &[u16], w: i32, x: i32, y: i32, fg: Rgb565, bg: Rgb565,
+) {
+    let h = rows.len() as u32;
+    let area = Rectangle::new(Point::new(x, y), Size::new(w as u32, h));
+    let it = rows
+        .iter()
+        .flat_map(move |r| (0..w).map(move |c| if r & (0x8000 >> c) != 0 { fg } else { bg }));
+    d.fill_contiguous(&area, it).ok();
 }
 
-fn small_right<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, right: i32, y: i32, inv: bool) {
-    small(d, s, right - 6 * s.len() as i32, y, inv);
+/// Silkscreen tag box (2 px border in the design): 9 px tall.
+fn tag<D: DrawTarget<Color = Rgb565> + ?Sized>(
+    d: &mut D, s: &str, x: i32, y: i32, border: Rgb565, fg: Rgb565, inside: Rgb565,
+) -> i32 {
+    let w = SILK.width(s) + 4;
+    rbox(d, x, y, w, 9, 1, Some(border), inside);
+    text(d, &SILK, s, x + 2, y + 1, fg, inside);
+    x + w
 }
 
-fn centered<D: DrawTarget<Color = Rgb565>>(d: &mut D, s: &str, y: i32, font: &MonoFont, inv: bool) {
-    let cw = font.character_size.width as i32;
-    text(d, s, (W - cw * s.len() as i32) / 2, y, font, inv);
+/// "145.500" + "00" (10 Hz digits), as the design splits a frequency.
+fn freq_parts(hz: u32) -> (Buf<10>, Buf<4>) {
+    let mut big: Buf<10> = Buf::new();
+    let mhz = hz / 1_000_000;
+    let khz = (hz / 1000) % 1000;
+    big.u(mhz, 3).ch(b'.').u(khz, 3);
+    let mut small: Buf<4> = Buf::new();
+    small.u((hz % 1000) / 10, 2);
+    (big, small)
 }
 
-pub fn clear<D: DrawTarget<Color = Rgb565>>(d: &mut D) {
-    fill(d, 0, 0, W, H, BG);
+/// Big frequency with small 10 Hz digits, right edge at `right`.
+fn big_freq<D: DrawTarget<Color = Rgb565> + ?Sized>(
+    d: &mut D, hz: u32, right: i32, y: i32, fg: Rgb565, bg: Rgb565,
+) {
+    let (b, s) = freq_parts(hz);
+    let sw = VT.width(s.as_str());
+    // small digits sit on the big digits' baseline
+    text(d, &VT, s.as_str(), right - sw, y + 6, fg, bg);
+    fill(d, right - sw, y, sw, 6, bg);
+    fill(d, right - sw - 1, y, 1, BIG.h as i32, bg);
+    text_right(d, &BIG, b.as_str(), right - sw - 1, y, fg, bg);
 }
 
-pub fn draw_boot<D: DrawTarget<Color = Rgb565>>(d: &mut D, chip_id: u16, cal_ok: bool) {
-    clear(d);
-    centered(d, "MAREX 5RH", 30, &FONT_10X20, false);
-    let mut b: Buf<24> = Buf::new();
-    b.s("v").s(env!("CARGO_PKG_VERSION")).s(" ").s(env!("MAREX_GIT_REV"));
-    centered(d, b.as_str(), 60, &FONT_6X10, false);
-    let mut c: Buf<24> = Buf::new();
-    c.s("RF ").hex16(chip_id).s(if chip_id == 0x4829 { " OK" } else { " ??" });
-    centered(d, c.as_str(), 76, &FONT_6X10, false);
-    centered(d, if cal_ok { "Calibration OK" } else { "NO CALIBRATION" }, 92, &FONT_6X10, !cal_ok);
+fn big_freq_center<D: DrawTarget<Color = Rgb565> + ?Sized>(
+    d: &mut D, hz: u32, cx: i32, y: i32, fg: Rgb565, bg: Rgb565,
+) {
+    let (b, s) = freq_parts(hz);
+    let w = BIG.width(b.as_str()) + 1 + VT.width(s.as_str());
+    big_freq(d, hz, cx - w / 2 + w, y, fg, bg);
 }
 
-pub fn draw_pc_link<D: DrawTarget<Color = Rgb565>>(d: &mut D) {
-    clear(d);
-    centered(d, "PC LINK", 44, &FONT_10X20, false);
-    centered(d, "reading memory...", 72, &FONT_6X10, false);
+// ---------------------------------------------------------------------------
+// Redraw bookkeeping.
+
+struct Hasher(u32);
+
+impl Hasher {
+    fn mix(&mut self, v: u32) {
+        self.0 = (self.0 ^ v).wrapping_mul(0x0100_0193);
+    }
 }
 
-/// Cheap change-detection keys per region.
+impl OriginDimensions for Hasher {
+    fn size(&self) -> Size {
+        Size::new(W as u32, H as u32)
+    }
+}
+
+impl DrawTarget for Hasher {
+    type Color = Rgb565;
+    type Error = Infallible;
+
+    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, px: I) -> Result<(), Infallible> {
+        for Pixel(p, c) in px {
+            self.mix((p.x as u32) | ((p.y as u32) << 8));
+            self.mix(RawU16::from(c).into_inner() as u32);
+        }
+        Ok(())
+    }
+
+    fn fill_contiguous<I: IntoIterator<Item = Rgb565>>(&mut self, a: &Rectangle, c: I) -> Result<(), Infallible> {
+        self.mix((a.top_left.x as u32) | ((a.top_left.y as u32) << 8) | (a.size.width << 16));
+        for c in c {
+            self.mix(RawU16::from(c).into_inner() as u32);
+        }
+        Ok(())
+    }
+
+    fn fill_solid(&mut self, a: &Rectangle, c: Rgb565) -> Result<(), Infallible> {
+        self.mix((a.top_left.x as u32) | ((a.top_left.y as u32) << 8));
+        self.mix(a.size.width | (a.size.height << 8) | ((RawU16::from(c).into_inner() as u32) << 16));
+        Ok(())
+    }
+}
+
+const PARTS: usize = 12;
+
 pub struct UiState {
+    page: Option<Page>,
+    theme: u8,
     status: u32,
-    main: u32,
-    rssi: i32,
-    footer: u32,
-    first: bool,
+    title: u32,
+    foot: u32,
+    toast: u32,
+    parts: [u32; PARTS],
 }
 
 impl UiState {
     pub const fn new() -> Self {
-        UiState { status: 0, main: 0, rssi: i32::MIN, footer: 0, first: true }
+        UiState { page: None, theme: 0xFF, status: 0, title: 0, foot: 0, toast: 0, parts: [0; PARTS] }
     }
 }
 
-fn mix(h: u32, v: u32) -> u32 {
-    (h ^ v).wrapping_mul(0x0100_0193)
-}
-
-fn power_char(p: Power) -> &'static str {
-    match p {
-        Power::Low => "L",
-        Power::Mid => "M",
-        Power::High => "H",
+/// Draw `f` only if what it would draw changed.
+fn region<D, F>(d: &mut D, key: &mut u32, f: F)
+where
+    D: DrawTarget<Color = Rgb565>,
+    F: Fn(&mut T),
+{
+    let mut h = Hasher(0x811C_9DC5);
+    f(&mut h as &mut T);
+    if h.0 != *key {
+        *key = h.0;
+        let mut w = Wrap(d);
+        f(&mut w as &mut T);
     }
 }
 
-fn status_info(app: &App, b: &mut Buf<12>) {
-    match app.settings.status_info {
-        StatusInfo::Voltage => {
-            let cv = app.battery_cv();
-            b.u(cv / 100, 1).ch(b'.').u((cv % 100) / 10, 1).ch(b'V');
+/// Object-safe wrapper so region closures take one concrete target type.
+pub trait DrawTargetRgb {
+    fn fill_solid_(&mut self, a: &Rectangle, c: Rgb565);
+    fn fill_contiguous_(&mut self, a: &Rectangle, c: &mut dyn Iterator<Item = Rgb565>);
+    fn draw_iter_(&mut self, p: &mut dyn Iterator<Item = Pixel<Rgb565>>);
+}
+
+struct Wrap<'a, D: ?Sized>(&'a mut D);
+
+/// Sized forwarder so embedded-graphics primitives can draw into `?Sized` targets.
+struct Fwd<'a, D: ?Sized>(&'a mut D);
+
+impl<D: DrawTarget<Color = Rgb565> + ?Sized> Dimensions for Fwd<'_, D> {
+    fn bounding_box(&self) -> Rectangle {
+        Rectangle::new(Point::zero(), Size::new(W as u32, H as u32))
+    }
+}
+
+impl<D: DrawTarget<Color = Rgb565> + ?Sized> DrawTarget for Fwd<'_, D> {
+    type Color = Rgb565;
+    type Error = Infallible;
+    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, px: I) -> Result<(), Infallible> {
+        self.0.draw_iter(px).ok();
+        Ok(())
+    }
+    fn fill_contiguous<I: IntoIterator<Item = Rgb565>>(&mut self, a: &Rectangle, c: I) -> Result<(), Infallible> {
+        self.0.fill_contiguous(a, c).ok();
+        Ok(())
+    }
+    fn fill_solid(&mut self, a: &Rectangle, c: Rgb565) -> Result<(), Infallible> {
+        self.0.fill_solid(a, c).ok();
+        Ok(())
+    }
+}
+
+impl<D: DrawTarget<Color = Rgb565> + ?Sized> DrawTargetRgb for Wrap<'_, D> {
+    fn fill_solid_(&mut self, a: &Rectangle, c: Rgb565) {
+        self.0.fill_solid(a, c).ok();
+    }
+    fn fill_contiguous_(&mut self, a: &Rectangle, c: &mut dyn Iterator<Item = Rgb565>) {
+        self.0.fill_contiguous(a, c).ok();
+    }
+    fn draw_iter_(&mut self, p: &mut dyn Iterator<Item = Pixel<Rgb565>>) {
+        self.0.draw_iter(p).ok();
+    }
+}
+
+impl DrawTargetRgb for Hasher {
+    fn fill_solid_(&mut self, a: &Rectangle, c: Rgb565) {
+        self.fill_solid(a, c).ok();
+    }
+    fn fill_contiguous_(&mut self, a: &Rectangle, c: &mut dyn Iterator<Item = Rgb565>) {
+        self.fill_contiguous(a, c).ok();
+    }
+    fn draw_iter_(&mut self, p: &mut dyn Iterator<Item = Pixel<Rgb565>>) {
+        self.draw_iter(p).ok();
+    }
+}
+
+impl Dimensions for dyn DrawTargetRgb + '_ {
+    fn bounding_box(&self) -> Rectangle {
+        Rectangle::new(Point::zero(), Size::new(W as u32, H as u32))
+    }
+}
+
+impl DrawTarget for dyn DrawTargetRgb + '_ {
+    type Color = Rgb565;
+    type Error = Infallible;
+    fn draw_iter<I: IntoIterator<Item = Pixel<Rgb565>>>(&mut self, px: I) -> Result<(), Infallible> {
+        self.draw_iter_(&mut px.into_iter());
+        Ok(())
+    }
+    fn fill_contiguous<I: IntoIterator<Item = Rgb565>>(&mut self, a: &Rectangle, c: I) -> Result<(), Infallible> {
+        self.fill_contiguous_(a, &mut c.into_iter());
+        Ok(())
+    }
+    fn fill_solid(&mut self, a: &Rectangle, c: Rgb565) -> Result<(), Infallible> {
+        self.fill_solid_(a, c);
+        Ok(())
+    }
+}
+
+type T<'a> = dyn DrawTargetRgb + 'a;
+
+// ---------------------------------------------------------------------------
+// Frame.
+
+pub fn draw<D: DrawTarget<Color = Rgb565>, S: Src>(d: &mut D, s: &S, st: &mut UiState) {
+    let page = s.page();
+    let th = s.theme();
+    let p = palette(th);
+    if st.page != Some(page) || st.theme != th {
+        fill(d, 0, 0, W, H, p.bg);
+        *st = UiState::new();
+        st.page = Some(page);
+        st.theme = th;
+    }
+
+    region(d, &mut st.status, |t| draw_status(t, &p, &s.status()));
+    region(d, &mut st.title, |t| draw_title(t, &p, s, page));
+
+    // A toast covers part of the body: when it changes, repaint what's under it.
+    let mut th_ = Hasher(1);
+    if let Some(m) = s.toast() {
+        for b in m.bytes() {
+            th_.mix(b as u32);
         }
-        StatusInfo::Uptime => {
-            let s = app.uptime_s();
-            b.u(s / 3600, 1).ch(b':').u((s / 60) % 60, 2).ch(b':').u(s % 60, 2);
+    }
+    if th_.0 != st.toast {
+        st.toast = th_.0;
+        st.parts = [0; PARTS];
+    }
+    for i in 0..parts(page) {
+        region(d, &mut st.parts[i], |t| draw_part(t, &p, s, page, i));
+    }
+    if let Some(m) = s.toast() {
+        let mut w = Wrap(d);
+        draw_toast(&mut w as &mut T, &p, m);
+    }
+    region(d, &mut st.foot, |t| draw_foot(t, &p, &s.softkeys()));
+}
+
+fn parts(page: Page) -> usize {
+    match page {
+        Page::Home => 2,
+        Page::Menu => MENU_PAGE as usize,
+        Page::List => 8,
+        Page::Edit => 1,
+        Page::Rx => 3,
+        Page::Tx => 4,
+    }
+    .min(PARTS)
+}
+
+fn draw_part<S: Src>(t: &mut T, p: &Palette, s: &S, page: Page, i: usize) {
+    match page {
+        Page::Home => draw_vfo(t, p, &s.vfo(i as u8), i as i32),
+        Page::Menu => draw_tile(t, p, s.menu_idx(), i as u8),
+        Page::List => draw_list_part(t, p, s, i),
+        Page::Edit => draw_edit(t, p, &s.edit()),
+        Page::Rx => draw_rx(t, p, &s.rx(), i),
+        Page::Tx => draw_tx(t, p, &s.tx(), i),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Chrome: status bar, title pill, softkeys, toast.
+
+const LOCK: [u16; 8] = [0x3800, 0x4400, 0x4400, 0xFE00, 0xFE00, 0xFE00, 0xFE00, 0xFE00];
+const BOLT: [u16; 8] = [0x1800, 0x2000, 0x4000, 0xF800, 0x1000, 0x2000, 0x4000, 0x8000];
+
+fn draw_status(t: &mut T, p: &Palette, st: &Status) {
+    fill(t, 0, 0, W, STATUS_H - 1, p.bg);
+    fill(t, 0, STATUS_H - 1, W, 1, p.ink);
+    // signal bars: design viewBox 11x8
+    for i in 0..4 {
+        let h = 2 + 2 * i;
+        let c = if st.sig as i32 > i { p.ink } else { p.soft };
+        fill(t, 3 + 3 * i, 2 + 8 - h, 2, h, c);
+    }
+    let pw = ["L", "M", "H"][st.power as usize % 3];
+    let mut x = tag(t, pw, 17, 1, p.ink, p.bg, p.ink) + 2;
+    if st.monitor {
+        x = tag(t, "MON", x, 1, p.ink, p.ink, p.bg) + 2;
+    }
+    if st.torch {
+        tag(t, "TORCH", x, 1, p.ink, p.ink, p.bg);
+    }
+    // right: [lock] battery bolt info
+    let info = st.info.as_str();
+    let right = W - 3;
+    let tx = right - SILK.width(info);
+    text(t, &SILK, info, tx, 2, p.ink, p.bg);
+    sprite(t, &BOLT, 5, tx - 6, 2, p.ink, p.bg);
+    let bx = tx - 6 - 16;
+    // battery 14x8: outline 12x8 + nub
+    rbox(t, bx, 2, 12, 8, 0, Some(p.ink), p.bg);
+    fill(t, bx + 12, 4, 2, 4, p.ink);
+    for i in 0..3 {
+        if (st.batt as i32) > i {
+            fill(t, bx + 2 + 3 * i, 4, 2, 4, p.ink);
         }
     }
+    if st.locked {
+        sprite(t, &LOCK, 7, bx - 10, 2, p.ink, p.bg);
+    }
 }
 
-fn draw_status<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App) {
-    fill(d, 0, 0, W, STATUS_H, BG);
-    let mut x = 1;
-    let mut tag = |d: &mut D, s: &str, inv: bool| {
-        small(d, s, x, 1, inv);
-        x += 6 * s.len() as i32 + 4;
-    };
-    if app.transmitting {
-        tag(d, "TX", true);
-    } else if app.audio_open {
-        tag(d, "RX", true);
-    }
-    tag(d, power_char(app.settings.power), false);
-    tag(d, if app.settings.wide { "W" } else { "N" }, false);
-    if app.monitor {
-        tag(d, "MON", false);
-    }
-    if app.locked {
-        tag(d, "LCK", false);
-    }
-    let mut b: Buf<12> = Buf::new();
-    status_info(app, &mut b);
-    small_right(d, b.as_str(), W - 1, 1, false);
-    fill(d, 0, STATUS_H, W, 1, FG);
-}
-
-fn status_key(app: &App) -> u32 {
-    let mut h = 1;
-    h = mix(h, app.transmitting as u32 | (app.audio_open as u32) << 1 | (app.monitor as u32) << 2);
-    h = mix(h, app.locked as u32 | (app.settings.wide as u32) << 1);
-    h = mix(h, app.settings.power as u32);
-    h = mix(h, match app.settings.status_info {
-        StatusInfo::Voltage => app.battery_cv() / 10,
-        StatusInfo::Uptime => app.uptime_s() | 0x8000_0000,
-    });
-    h
-}
-
-fn main_key(app: &App) -> u32 {
-    let mut h = mix(7, app.screen as u32);
-    h = mix(h, app.settings.freq_hz);
-    h = mix(h, app.settings.step_idx as u32);
-    h = mix(h, app.menu_idx as u32 | (app.edit_val as u32) << 8 | (app.wx_idx as u32) << 16);
-    h = mix(h, app.entry_len as u32);
-    for &e in &app.entry {
-        h = mix(h, e as u32);
-    }
-    h = mix(h, app.transmitting as u32 | (app.show_full_rx() as u32) << 1);
-    if app.transmitting {
-        h = mix(h, app.tx_remaining_s());
-    }
-    h = mix(h, app.msg.map(|m| m.as_ptr() as u32).unwrap_or(0));
-    h
-}
-
-fn draw_freq_block<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App) {
-    let mut b: Buf<16> = Buf::new();
-    if app.screen == Screen::Entry {
-        for i in 0..6 {
-            if i == 3 {
-                b.ch(b'.');
+fn draw_title<S: Src>(t: &mut T, p: &Palette, s: &S, page: Page) {
+    let mut l: Buf<12> = Buf::new();
+    let mut c: Buf<16> = Buf::new();
+    let mut r: Buf<12> = Buf::new();
+    match page {
+        Page::Home | Page::Tx => return,
+        Page::Menu => {
+            let pages = (MENU.len() as u8 + MENU_PAGE - 1) / MENU_PAGE;
+            c.s("MENU");
+            r.u((s.menu_idx() / MENU_PAGE) as u32 + 1, 1).ch(b'/').u(pages as u32, 1);
+        }
+        Page::List => {
+            let li = s.list();
+            c.s(li.title);
+            if li.cur != 0xFF {
+                r.u(li.cur as u32 + 1, 2).ch(b'/').u(li.len as u32, 2);
             }
-            if (i as u8) < app.entry_len {
-                b.ch(b'0' + app.entry[i]);
-            } else {
-                b.ch(b'_');
+        }
+        Page::Edit => {
+            let e = s.edit();
+            c.u(e.num as u32, 2).ch(b' ').s(e.code);
+            r.u(e.cur as u32 + 1, 1).ch(b'/').u(e.n as u32, 1);
+        }
+        Page::Rx => {
+            let rx = s.rx();
+            l.s(rx.side);
+            c.s("RECEIVE");
+            if rx.monitor {
+                r.s("MONITOR");
             }
         }
-    } else {
-        b.freq(app.settings.freq_hz);
     }
-    centered(d, b.as_str(), 40, &FONT_10X20, false);
-    let mut l: Buf<24> = Buf::new();
-    if app.screen == Screen::Entry {
-        l.s("ENTER MHz");
-    } else {
-        l.s("VFO  FM  step ").s(app.edit_label(MenuItem::Step, app.settings.step_idx));
-    }
-    centered(d, l.as_str(), 22, &FONT_6X10, false);
+    rbox(t, 3, TITLE_Y, W - 6, TITLE_H, 2, None, p.ink);
+    text(t, &SILK, l.as_str(), 7, TITLE_Y + 2, p.bg, p.ink);
+    text_center(t, &SILK, c.as_str(), W / 2, TITLE_Y + 2, p.bg, p.ink);
+    text_right(t, &SILK, r.as_str(), W - 7, TITLE_Y + 2, p.bg, p.ink);
 }
 
-fn draw_main<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App) {
-    fill(d, 0, MAIN_Y, W, MAIN_H, BG);
-    match app.screen {
-        Screen::Home | Screen::Entry => {
-            if app.transmitting {
-                centered(d, " TRANSMIT ", 22, &FONT_10X20, true);
-                let mut b: Buf<16> = Buf::new();
-                b.freq(app.settings.freq_hz);
-                centered(d, b.as_str(), 50, &FONT_10X20, false);
-                let mut t: Buf<16> = Buf::new();
-                t.s("TOT ").u(app.tx_remaining_s(), 1).s("s");
-                centered(d, t.as_str(), 78, &FONT_6X10, false);
-            } else if app.show_full_rx() {
-                centered(d, " RECEIVE ", 20, &FONT_10X20, true);
-                let mut b: Buf<16> = Buf::new();
-                b.freq(app.settings.freq_hz);
-                centered(d, b.as_str(), 46, &FONT_10X20, false);
-            } else {
-                draw_freq_block(d, app);
-            }
-        }
-        Screen::Menu => {
-            small(d, "MENU", 2, MAIN_Y + 1, false);
-            let mut pos: Buf<8> = Buf::new();
-            pos.u(app.menu_idx as u32 + 1, 1).ch(b'/').u(MENU.len() as u32, 1);
-            small_right(d, pos.as_str(), W - 2, MAIN_Y + 1, false);
-            let n = MENU.len() as i32;
-            let sel = app.menu_idx as i32;
-            let top = (sel - MENU_ROWS + 1).clamp(0, (n - MENU_ROWS).max(0));
-            for r in 0..MENU_ROWS.min(n) {
-                let i = top + r;
-                let item = MENU[i as usize];
-                let y = MAIN_Y + 12 + r * ROW_H;
-                let inv = i == sel;
-                if inv {
-                    fill(d, 0, y - 1, W, ROW_H, FG);
+fn draw_foot(t: &mut T, p: &Palette, k: &[&str; 3]) {
+    fill(t, 0, FOOT_Y, W, 1, p.ink);
+    fill(t, 0, FOOT_Y + 1, W, H - FOOT_Y - 1, p.bg);
+    let y = FOOT_Y + 3;
+    text(t, &SILK, k[0], 3, y, p.ink, p.bg);
+    text_center(t, &SILK, k[1], W / 2, y, p.mid, p.bg);
+    text_right(t, &SILK, k[2], W - 3, y, p.ink, p.bg);
+}
+
+fn draw_toast(t: &mut T, p: &Palette, m: &str) {
+    // design: left/right 60 px, top 156 px, 3 px bg ring
+    let (x, y, w, h) = (20, 52, W - 40, 15);
+    rbox(t, x - 1, y - 1, w + 2, h + 2, 2, Some(p.bg), p.ink);
+    text_center(t, &SILK, m, W / 2, y + 4, p.bg, p.ink);
+}
+
+// ---------------------------------------------------------------------------
+// Home: two VFO boxes.
+
+fn draw_vfo(t: &mut T, p: &Palette, v: &Vfo, i: i32) {
+    let (x, w, h) = (3, W - 6, 49);
+    let y = STATUS_H + 2 + i * (h + 2);
+    let (bd, fg) = if v.active { (p.ink, p.ink) } else { (p.soft, p.mid) };
+    rbox(t, x, y, w, h, 2, Some(bd), p.bg);
+    // badge + name + mode
+    rbox(t, x + 3, y + 3, 9, 9, 1, None, if v.active { p.ink } else { p.mid });
+    text_center(t, &SILK, v.side, x + 8, y + 4, p.bg, if v.active { p.ink } else { p.mid });
+    text(t, &SILK, v.name, x + 16, y + 4, fg, p.bg);
+    text_right(t, &SILK, v.mode, x + w - 4, y + 4, fg, p.bg);
+    // frequency (or entry)
+    let fy = y + 16;
+    match &v.entry {
+        Some(e) => {
+            let mut b: Buf<10> = Buf::new();
+            let digits = e.as_str().as_bytes();
+            for k in 0..6 {
+                if k == 3 {
+                    b.ch(b'.');
                 }
-                small(d, item.label(), 4, y, inv);
-                let mut v: Buf<12> = Buf::new();
-                value_text(app, item, app.item_value(item), &mut v);
-                small_right(d, v.as_str(), W - 4, y, inv);
+                b.ch(*digits.get(k).unwrap_or(&b'_'));
             }
+            fill(t, x + 2, fy, w - 4, BIG.h as i32, p.bg);
+            text_right(t, &BIG, b.as_str(), x + w - 4 - 15, fy, fg, p.bg);
         }
-        Screen::Edit => {
-            let item = MENU[app.menu_idx as usize];
-            centered(d, item.label(), MAIN_Y + 8, &FONT_6X10, false);
-            let mut v: Buf<12> = Buf::new();
-            value_text(app, item, app.edit_val, &mut v);
-            centered(d, v.as_str(), 50, &FONT_10X20, true);
-            centered(d, "UP/DOWN change", 84, &FONT_6X10, false);
-        }
-        Screen::Weather => {
-            small(d, "WEATHER (NOAA)", 2, MAIN_Y + 1, false);
-            for (i, &f) in WX_FREQS.iter().enumerate() {
-                let y = MAIN_Y + 13 + i as i32 * ROW_H;
-                let inv = i as u8 == app.wx_idx;
-                if inv {
-                    fill(d, 0, y - 1, W, ROW_H, FG);
-                }
-                let mut b: Buf<20> = Buf::new();
-                b.s("WX").u(i as u32 + 1, 1).s("  ").freq(f);
-                small(d, b.as_str(), 4, y, inv);
-            }
-        }
-        Screen::About => {
-            centered(d, "MAREX 5RH", MAIN_Y + 6, &FONT_10X20, false);
-            let mut a: Buf<24> = Buf::new();
-            a.s("v").s(env!("CARGO_PKG_VERSION")).s(" ").s(env!("MAREX_GIT_REV"));
-            centered(d, a.as_str(), 50, &FONT_6X10, false);
-            let mut c: Buf<24> = Buf::new();
-            c.s("RF chip ").hex16(app.chip_id);
-            centered(d, c.as_str(), 64, &FONT_6X10, false);
-            centered(d, if app.cal_ok { "Calibration found" } else { "No calibration!" }, 78, &FONT_6X10, !app.cal_ok);
-            centered(d, "GPL-3.0", 92, &FONT_6X10, false);
-        }
+        None => big_freq(t, v.hz, x + w - 4, fy, fg, p.bg),
     }
-    if let Some(m) = app.msg {
-        let w = 6 * m.len() as i32 + 8;
-        let x = (W - w) / 2;
-        fill(d, x - 1, 89, w + 2, 14, FG);
-        fill(d, x, 90, w, 12, BG);
-        small(d, m, x + 4, 91, false);
+    // bottom row: tags, or the S-meter while receiving
+    let ty = y + h - 12;
+    match v.meter {
+        Some(segs) => meter(t, p, x + 4, ty + 1, w - 8, 7, segs, p.ink),
+        None => {
+            let tb = if v.active { p.ink } else { p.soft };
+            let mut tx = x + 4;
+            tx = tag(t, ["L", "M", "H"][v.power as usize % 3], tx, ty, tb, fg, p.bg) + 2;
+            tx = tag(t, if v.wide { "W" } else { "N" }, tx, ty, tb, fg, p.bg) + 2;
+            tag(t, v.step, tx, ty, tb, fg, p.bg);
+        }
     }
 }
 
-fn value_text(app: &App, item: MenuItem, v: u8, b: &mut Buf<12>) {
-    match item {
-        MenuItem::Squelch => {
-            b.u(v as u32, 1);
+/// 15-segment S-meter (S1..S9, +20..+60).
+fn meter(t: &mut T, p: &Palette, x: i32, y: i32, w: i32, h: i32, segs: u8, ink: Rgb565) {
+    let sw = (w - 14) / 15;
+    let x0 = x + (w - (sw * 15 + 14)) / 2;
+    for i in 0..15 {
+        let sx = x0 + i * (sw + 1);
+        let lit = (segs as i32) > i;
+        rbox(t, sx, y, sw, h, 0, Some(ink), if lit { ink } else { p.bg });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Menu: 3x2 tiles per page.
+
+fn draw_tile(t: &mut T, p: &Palette, cur: u8, i: u8) {
+    let page = cur / MENU_PAGE;
+    let item = page * MENU_PAGE + i;
+    let col = (i % 3) as i32;
+    let row = (i / 3) as i32;
+    let tw = [49, 49, 50][col as usize];
+    let x = 3 + col * 52;
+    let th = 41;
+    let y = BODY_Y + 3 + row * (th + 3);
+    if item as usize >= MENU.len() {
+        fill(t, x, y, tw, th, p.bg);
+        return;
+    }
+    let sel = item == cur;
+    let (bgc, fg) = if sel { (p.ink, p.bg) } else { (p.bg, p.ink) };
+    rbox(t, x, y, tw, th, 2, Some(p.ink), bgc);
+    let mut n: Buf<4> = Buf::new();
+    n.u(i as u32 + 1, 1);
+    text(t, &SILK, n.as_str(), x + 3, y + 2, fg, bgc);
+    sprite(t, &icons::ICONS[item as usize], 16, x + tw / 2 - 8, y + 6, fg, bgc);
+    text_center(t, &SILK, MENU[item as usize], x + tw / 2, y + 25, fg, bgc);
+    if !sel {
+        // dithered foot (6 px checker in the design)
+        let it = (0..2).flat_map(|r| (0..tw - 4).map(move |c| if (r + c) % 2 == 0 { p.ink } else { p.bg }));
+        t.fill_contiguous(&Rectangle::new(Point::new(x + 2, y + th - 3), Size::new((tw - 4) as u32, 2)), it).ok();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lists (settings, weather, info): 7 rows of 12 px.
+
+const ROWS: u8 = 7;
+const ROW_H: i32 = 12;
+
+fn list_top(li: &ListInfo) -> u8 {
+    if li.cur == 0xFF || li.len <= ROWS {
+        return 0;
+    }
+    li.cur.saturating_sub(3).min(li.len - ROWS)
+}
+
+fn draw_list_part<S: Src>(t: &mut T, p: &Palette, s: &S, i: usize) {
+    let li = s.list();
+    let sb = li.len > ROWS;
+    let right = if sb { W - 9 } else { W - 3 };
+    if i == 7 {
+        // scrollbar (or nothing)
+        if sb {
+            let (y0, h) = (BODY_Y + 2, ROWS as i32 * ROW_H);
+            fill(t, W - 6, y0, 3, h, p.bg);
+            fill(t, W - 5, y0, 1, h, p.soft);
+            let top = list_top(&li) as i32;
+            let th = (h * ROWS as i32 / li.len as i32).max(4);
+            let ty = y0 + h * top / li.len as i32;
+            fill(t, W - 6, ty, 3, th, p.ink);
         }
-        MenuItem::Backlight => {
-            let s = BACKLIGHT_CHOICES[v as usize % BACKLIGHT_CHOICES.len()];
-            if s == 0 {
-                b.s("Always");
-            } else {
-                b.u(s as u32, 1).s("s");
+        return;
+    }
+    let idx = list_top(&li) + i as u8;
+    let y = BODY_Y + 2 + i as i32 * ROW_H;
+    if idx >= li.len {
+        fill(t, 3, y, right - 3, ROW_H, p.bg);
+        return;
+    }
+    let r = s.row(idx);
+    let sel = idx == li.cur;
+    let (bgc, fg, nc) = if sel { (p.ink, p.bg, p.bg) } else { (p.bg, p.ink, p.mid) };
+    rbox(t, 3, y, right - 3, ROW_H, 1, None, bgc);
+    let ty = y + 1;
+    if li.num_w > 0 {
+        text(t, &VT, r.num.as_str(), 6, ty, nc, bgc);
+    }
+    text(t, &VT, r.label.as_str(), 6 + li.num_w as i32, ty, fg, bgc);
+    text_right(t, &VT, r.val.as_str(), right - 3, ty, fg, bgc);
+}
+
+// ---------------------------------------------------------------------------
+// Edit: name, < value >, description, option dots.
+
+const ARROW_L: [u16; 9] = [0x0800, 0x1800, 0x3800, 0x7800, 0xF800, 0x7800, 0x3800, 0x1800, 0x0800];
+const ARROW_R: [u16; 9] = [0x8000, 0xC000, 0xE000, 0xF000, 0xF800, 0xF000, 0xE000, 0xC000, 0x8000];
+
+fn draw_edit(t: &mut T, p: &Palette, e: &EditInfo) {
+    fill(t, 0, BODY_Y, W, FOOT_Y - BODY_Y, p.bg);
+    let cx = W / 2;
+    let mut name: Buf<20> = Buf::new();
+    for b in e.name.bytes() {
+        name.ch(b.to_ascii_uppercase());
+    }
+    text_center(t, &SILK, name.as_str(), cx, BODY_Y + 6, p.mid, p.bg);
+    let vy = BODY_Y + 17;
+    text_center(t, &BIG, e.val.as_str(), cx, vy, p.ink, p.bg);
+    sprite(t, &ARROW_L, 5, 10, vy + 3, p.ink, p.bg);
+    sprite(t, &ARROW_R, 5, W - 15, vy + 3, p.ink, p.bg);
+    // description: VT, wrapped to two lines of 21 chars
+    let desc = e.desc.as_bytes();
+    let max = 21usize;
+    let mut start = 0usize;
+    for line in 0..2 {
+        if start >= desc.len() {
+            break;
+        }
+        let mut end = (start + max).min(desc.len());
+        if end < desc.len() {
+            if let Some(sp) = desc[start..end].iter().rposition(|&c| c == b' ') {
+                end = start + sp;
             }
         }
-        MenuItem::Weather | MenuItem::About => {
-            b.s(">");
+        let s = core::str::from_utf8(&desc[start..end]).unwrap_or("");
+        text_center(t, &VT, s, cx, BODY_Y + 39 + line * 11, p.mid, p.bg);
+        start = end + 1;
+    }
+    // option dots (4 px squares)
+    let n = e.n.min(20) as i32;
+    let dw = n * 6 - 2;
+    for k in 0..n {
+        let dx = cx - dw / 2 + k * 6;
+        rbox(t, dx, BODY_Y + 66, 4, 4, 0, Some(p.ink), if k == e.cur as i32 { p.ink } else { p.bg });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// RX full screen and TX.
+
+fn s_label(segs: u8, b: &mut Buf<8>) {
+    if segs <= 9 {
+        b.ch(b'S').u(segs as u32, 1);
+    } else {
+        b.s("S9+").u((segs as u32 - 9) * 10, 2);
+    }
+}
+
+fn draw_rx(t: &mut T, p: &Palette, r: &RxInfo, i: usize) {
+    match i {
+        0 => {
+            fill(t, 0, BODY_Y, W, 26, p.bg);
+            big_freq_center(t, r.hz, W / 2, BODY_Y + 4, p.ink, p.bg);
+            text_center(t, &SILK, r.name, W / 2, BODY_Y + 21, p.mid, p.bg);
         }
-        MenuItem::Spectrum => {
-            b.s("soon");
+        1 => {
+            let y = BODY_Y + 32;
+            fill(t, 0, y, W, 22, p.bg);
+            meter(t, p, 4, y, W - 8, 8, r.segs, p.ink);
+            const LB: [(i32, &str); 8] =
+                [(0, "1"), (2, "3"), (4, "5"), (6, "7"), (8, "9"), (10, "+20"), (12, "+40"), (14, "+60")];
+            let sw = (W - 8 - 14) / 15;
+            let x0 = 4 + (W - 8 - (sw * 15 + 14)) / 2;
+            for (k, l) in LB {
+                text_center(t, &SILK, l, x0 + k * (sw + 1) + sw / 2, y + 11, p.ink, p.bg);
+            }
         }
         _ => {
-            b.s(app.edit_label(item, v));
+            let y = FOOT_Y - 15;
+            fill(t, 0, y, W, 14, p.bg);
+            let mut b: Buf<16> = Buf::new();
+            b.s("RSSI ").i(r.dbm).s(" dBm");
+            text(t, &VT, b.as_str(), 5, y + 2, p.ink, p.bg);
+            let mut s: Buf<8> = Buf::new();
+            s_label(r.segs, &mut s);
+            let w = SILK.width(s.as_str()) + 6;
+            rbox(t, W - 4 - w, y + 2, w, 10, 1, None, p.ink);
+            text(t, &SILK, s.as_str(), W - 4 - w + 3, y + 4, p.bg, p.ink);
         }
     }
 }
 
-/// RSSI bar between the frequency and the footer (Home only).
-fn draw_rssi<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App, level: i32) {
-    let y = 72;
-    fill(d, 0, y, W, 30, BG);
-    let x0 = 22;
-    let bw = W - x0 - 6;
-    fill(d, x0, y + 4, bw, 1, FG);
-    // ticks for S1, S3, S5, S7, S9, +20, +40
-    for k in 0..7 {
-        let tx = x0 + k * bw / 6;
-        fill(d, tx, y + 2, 1, 3, FG);
-    }
-    let filled = level * bw / 100;
-    fill(d, x0, y + 7, filled, 8, FG);
-    fill(d, x0 + filled, y + 7, bw - filled, 8, BG);
-    small(d, "S", 6, y + 6, false);
-    let dbm = app.rssi_dbm();
-    let mut b: Buf<16> = Buf::new();
-    let s = s_units(dbm);
-    if s <= 9 {
-        b.s("S").u(s as u32, 1);
-    } else {
-        b.s("S9+").u((s - 9) as u32 * 10, 1);
-    }
-    b.s("  ").i(dbm).s(" dBm");
-    small(d, b.as_str(), x0, y + 18, false);
+const TX_ICON: [u16; 8] = [0x8010, 0xA050, 0xA650, 0xA650, 0xA650, 0x8610, 0x8610, 0x0600];
+
+fn mmss(s: u32, b: &mut Buf<16>) {
+    b.u(s / 60, 2).ch(b':').u(s % 60, 2);
 }
 
-/// S-unit (S9 = -93 dBm, 6 dB per unit); above S9 returns 9 + tens of dB.
-fn s_units(dbm: i32) -> i32 {
-    if dbm >= -93 {
-        9 + ((dbm + 93) / 10).min(6)
-    } else {
-        (9 - (-93 - dbm + 5) / 6).max(0)
-    }
-}
-
-/// 0..100 bar position from dBm (-130 .. -50 dBm).
-fn rssi_level(dbm: i32) -> i32 {
-    ((dbm + 130) * 100 / 80).clamp(0, 100)
-}
-
-fn draw_footer<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App) {
-    fill(d, 0, FOOTER_Y - 1, W, 1, FG);
-    fill(d, 0, FOOTER_Y, W, H - FOOTER_Y, BG);
-    let s = match app.screen {
-        Screen::Home => if app.locked { "Hold # to unlock" } else { "MENU  0-9 freq  * pwr" },
-        Screen::Entry => "MENU ok  * del  EXIT",
-        Screen::Menu => "UP/DN  MENU open  EXIT",
-        Screen::Edit => "MENU save  EXIT cancel",
-        Screen::Weather => "MENU tune  EXIT back",
-        Screen::About => "EXIT back",
-    };
-    small(d, s, 2, FOOTER_Y + 2, false);
-}
-
-pub fn draw<D: DrawTarget<Color = Rgb565>>(d: &mut D, app: &App, st: &mut UiState) {
-    if st.first {
-        clear(d);
-    }
-    let sk = status_key(app);
-    if st.first || sk != st.status {
-        st.status = sk;
-        draw_status(d, app);
-    }
-    let mk = main_key(app);
-    let main_changed = st.first || mk != st.main;
-    if main_changed {
-        st.main = mk;
-        draw_main(d, app);
-    }
-    let show_bar = matches!(app.screen, Screen::Home)
-        && !app.transmitting
-        && !app.show_full_rx()
-        && app.msg.is_none();
-    let full_bar = app.show_full_rx();
-    if show_bar || full_bar {
-        let lvl = rssi_level(app.rssi_dbm());
-        // quantize to 2% steps to limit redraws
-        let key = lvl / 2 * 2 + if full_bar { 1000 } else { 0 };
-        if main_changed || key != st.rssi {
-            st.rssi = key;
-            draw_rssi(d, app, lvl);
+fn draw_tx(t: &mut T, p: &Palette, x: &TxInfo, i: usize) {
+    // inverted panel, inset like the design (6/9 px -> 2/3 px)
+    let (px, py, pw, ph) = (3, STATUS_H + 2, W - 6, FOOT_Y - STATUS_H - 4);
+    let (ink, bg) = (p.bg, p.ink); // swapped on the panel
+    match i {
+        0 => {
+            rbox(t, px, py, pw, ph, 2, None, bg);
+            sprite(t, &TX_ICON, 12, px + 5, py + 4, ink, bg);
+            let mut h: Buf<8> = Buf::new();
+            h.s("TX  ").s(x.side);
+            text(t, &SILK, h.as_str(), px + 20, py + 5, ink, bg);
+            let pl = ["LOW 1W", "MID 5W", "HIGH 10W"][x.power as usize % 3];
+            text_right(t, &SILK, pl, px + pw - 5, py + 5, ink, bg);
         }
-    } else {
-        st.rssi = i32::MIN;
+        1 => {
+            fill(t, px + 2, py + 17, pw - 4, 26, bg);
+            big_freq_center(t, x.hz, W / 2, py + 18, ink, bg);
+            text_center(t, &SILK, x.name, W / 2, py + 35, ink, bg);
+        }
+        2 => {
+            let y = py + 50;
+            fill(t, px + 2, y, pw - 4, 8, bg);
+            text(t, &SILK, "PWR", px + 5, y + 1, ink, bg);
+            let on = [2, 5, 10][x.power as usize % 3];
+            for k in 0..10 {
+                fill(t, px + 25 + k * 12, y, 10, 6, if k < on { ink } else { p.dim });
+            }
+        }
+        _ => {
+            let y = py + 64;
+            fill(t, px + 2, y, pw - 4, 24, bg);
+            text(t, &SILK, "TOT", px + 5, y + 1, ink, bg);
+            let bw = pw - 30;
+            rbox(t, px + 25, y, bw, 6, 0, Some(ink), bg);
+            if x.tot_s > 0 {
+                let fw = ((bw as u32) * x.elapsed_s.min(x.tot_s) / x.tot_s) as i32;
+                fill(t, px + 25, y, fw, 6, ink);
+            }
+            let mut b: Buf<16> = Buf::new();
+            mmss(x.elapsed_s, &mut b);
+            b.s(" / ");
+            mmss(x.tot_s, &mut b);
+            text_center(t, &VT, b.as_str(), W / 2, y + 11, ink, bg);
+        }
     }
-    let fk = mix(app.screen as u32, app.locked as u32);
-    if st.first || fk != st.footer {
-        st.footer = fk;
-        draw_footer(d, app);
-    }
-    st.first = false;
+}
+
+// ---------------------------------------------------------------------------
+// Boot and PC link (drawn once, outside the region system).
+
+pub fn clear<D: DrawTarget<Color = Rgb565> + ?Sized>(d: &mut D, theme: u8) {
+    fill(d, 0, 0, W, H, palette(theme).bg);
+}
+
+pub fn draw_boot<D: DrawTarget<Color = Rgb565> + ?Sized>(d: &mut D, theme: u8, chip_id: u16, cal_ok: bool) {
+    let p = palette(theme);
+    clear(d, theme);
+    let mut w = Wrap(d);
+    let t: &mut T = &mut w;
+    text_center(t, &SILK, "M A R E X", W / 2, 22, p.ink, p.bg);
+    text_center(t, &BIG, "UV-5RH", W / 2, 34, p.ink, p.bg);
+    let mut v: Buf<24> = Buf::new();
+    v.s("FW ").s(env!("CARGO_PKG_VERSION")).s("  ").s(env!("MAREX_GIT_REV"));
+    text_center(t, &SILK, v.as_str(), W / 2, 56, p.mid, p.bg);
+    // progress bar (full: boot is done when this shows)
+    rbox(t, 32, 70, 96, 7, 0, Some(p.ink), p.bg);
+    fill(t, 34, 72, 92, 3, p.ink);
+    let mut c: Buf<24> = Buf::new();
+    c.s("RF ").hex16(chip_id).s(if chip_id == 0x4829 { " OK" } else { " ??" });
+    c.s(if cal_ok { "  CAL OK" } else { "  NO CAL" });
+    text_center(t, &SILK, c.as_str(), W / 2, 84, p.mid, p.bg);
+}
+
+pub fn draw_pc_link<D: DrawTarget<Color = Rgb565> + ?Sized>(d: &mut D, theme: u8) {
+    let p = palette(theme);
+    clear(d, theme);
+    let mut w = Wrap(d);
+    let t: &mut T = &mut w;
+    text_center(t, &BIG, "PC LINK", W / 2, 44, p.ink, p.bg);
+    text_center(t, &SILK, "READING MEMORY", W / 2, 66, p.mid, p.bg);
 }

@@ -6,6 +6,12 @@ pub struct Buf<const N: usize> {
     len: usize,
 }
 
+impl<const N: usize> Default for Buf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const N: usize> Buf<N> {
     pub const fn new() -> Self {
         Buf { b: [0; N], len: 0 }
@@ -70,6 +76,7 @@ impl<const N: usize> Buf<N> {
     }
 
     /// "145.50000" (MHz with 5 decimals).
+    #[allow(dead_code)]
     pub fn freq(&mut self, hz: u32) -> &mut Self {
         self.u(hz / 1_000_000, 1).ch(b'.').u((hz % 1_000_000) / 10, 5)
     }

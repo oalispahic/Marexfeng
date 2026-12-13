@@ -177,7 +177,7 @@ fn main() -> ! {
 
     let mut display = device::display::Display::new(&dp.gpiob, &dp.spi2);
     display.init(&mut cp.SYST);
-    ui::clear(display.as_draw_target());
+    ui::clear(display.as_draw_target(), 0);
     let backlight = device::display::Backlight::new(&dp.gpioa);
 
     let mut rfic = Fd6818::new(&dp.gpioa, &dp.gpioc);
@@ -197,8 +197,8 @@ fn main() -> ! {
 
     let settings = settings::Settings::load(&mut cal.nor);
     let cfg = ChannelConfig {
-        freq_hz: settings.freq_hz,
-        tx_freq_hz: settings.freq_hz,
+        freq_hz: settings.freq(),
+        tx_freq_hz: settings.freq(),
         wide_band: settings.wide,
         power: settings.power,
         subaudio_tx: SubAudio::None,
@@ -216,7 +216,7 @@ fn main() -> ! {
     let mut app = app::App::new(radio, keypad, flashlight, cal, settings, chip_id, cal_ok);
     app.start(&mut cp.SYST);
 
-    ui::draw_boot(display.as_draw_target(), chip_id, cal_ok);
+    ui::draw_boot(display.as_draw_target(), app.settings.theme, chip_id, cal_ok);
     backlight.on();
     delay_ms(900);
 
@@ -230,7 +230,7 @@ fn main() -> ! {
             delay_ms(50);
             if board::read_power_key(&dp.gpiob) {
                 app.shutdown(&mut cp.SYST);
-                ui::clear(display.as_draw_target());
+                ui::clear(display.as_draw_target(), app.settings.theme);
                 board::set_power_latch(&dp.gpiof, false);
                 loop {
                     cortex_m::asm::wfi();
@@ -240,7 +240,7 @@ fn main() -> ! {
 
         if cps_handshake.poll() {
             app.prepare_for_pc(&mut cp.SYST);
-            ui::draw_pc_link(display.as_draw_target());
+            ui::draw_pc_link(display.as_draw_target(), app.settings.theme);
             let cal = app.cal_mut();
             cps::run_session(&mut cp.SYST, |addr, buf| cal.read_raw(addr, buf));
         }

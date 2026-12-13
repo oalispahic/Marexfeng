@@ -17,7 +17,7 @@ WRAP := tools/wrap/uv5rm-wrap-tool
 APP_MAX := 61440
 BF   ?= $(OUT)/$(NAME).BF
 
-.PHONY: all setup ping cps-ping flash dump-cal dump-nor clean FORCE
+.PHONY: preview all setup ping cps-ping flash dump-cal dump-nor clean FORCE
 all: $(OUT)/$(NAME).BF
 
 setup: $(WRAP)
@@ -58,6 +58,11 @@ dump-cal:
 dump-nor:
 	@mkdir -p dumps
 	$(PY) tools/dump_nor.py tools $(PORT) dumps/nor_a.bin dumps/nor_b.bin
+
+# Render every UI screen to PNG on the PC (same ui/ code as the radio).
+preview:
+	cd tools/ui-preview && cargo run -q --release -- ../../build/preview
+	$(PY) -c "import glob,PIL.Image as I; [I.open(f).save(f[:-4]+'.png') for f in glob.glob('build/preview/*.ppm')]" 2>/dev/null || echo "PPM files in build/preview (pip install pillow for PNG)"
 
 clean:
 	rm -rf $(OUT)

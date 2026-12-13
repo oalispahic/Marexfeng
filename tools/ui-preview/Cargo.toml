@@ -1,0 +1,11 @@
+[package]
+name = "ui-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Render the Marex firmware UI to PNG on a PC (same ui/ code as the radio)."
+
+[dependencies]
+embedded-graphics = "0.8"
+
+[workspace]

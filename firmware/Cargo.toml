@@ -1,6 +1,6 @@
 [package]
 name = "marex-5rh"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Marex custom firmware for the Baofeng UV-5RH (AT32F421 + FD6818B)"
