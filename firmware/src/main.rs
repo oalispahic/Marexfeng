@@ -11,6 +11,7 @@ mod app;
 mod board;
 #[allow(dead_code)]
 mod cal;
+mod channels;
 #[allow(dead_code)] // upstream hardware layer: not every helper is used yet
 mod cps;
 #[allow(dead_code)] // upstream hardware layer: not every helper is used yet
@@ -213,7 +214,8 @@ fn main() -> ! {
     let keypad = device::keypad::Keypad::new(&dp.gpioa, &dp.gpiob);
     let flashlight = device::flashlight::Flashlight::new(&dp.gpiof);
 
-    let mut app = app::App::new(radio, keypad, flashlight, cal, settings, chip_id, cal_ok);
+    let fm_radio = device::fm_radio::FmRadio::new(&dp.gpioa, &dp.gpioc);
+    let mut app = app::App::new(radio, keypad, flashlight, fm_radio, cal, settings, chip_id, cal_ok);
     app.start(&mut cp.SYST);
 
     ui::draw_boot(display.as_draw_target(), app.settings.theme, chip_id, cal_ok);

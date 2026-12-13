@@ -7,6 +7,7 @@
 | Path | Origin | License |
 |---|---|---|
 | `firmware/src/drivers/{fd6818b,st7735,norflash}.rs` | K61 aura lineage, via the bf-5rh port | GPL-3.0 |
+| `firmware/src/drivers/rda5807.rs`, `firmware/src/device/fm_radio.rs`, CTCSS/DCS tables in `firmware/src/channels.rs` | bf-5rh-firmware-open `e52b236` | GPL-3.0 |
 | `firmware/src/{board,hal}/`, `firmware/src/device/{radio,keypad,display,flashlight}.rs`, `firmware/src/cps/frame.rs` | bf-5rh port | GPL-3.0 |
 | `firmware/at32f421-pac/`, `firmware/memory.x`, `firmware/.cargo/`, `firmware/rust-toolchain.toml` | bf-5rh port | Apache-2.0 (pac), GPL-3.0 |
 | `tools/flash.py`, `tools/cps_proto.py` | bf-5rh port (cps_proto: settle delay, 10 handshake attempts) | GPL-3.0 |

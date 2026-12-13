@@ -45,8 +45,8 @@ struct Mock {
     page: Page,
     theme: u8,
     menu: u8,
-    list: u8, // 0 radio, 1 display, 2 weather, 3 info
-    cur: u8,
+    list: u8, // 0 radio, 1 display, 2 weather, 3 info, 4 channels, 5 nor
+    cur: u16,
     edit: u8, // 0 squelch, 1 theme
     edit_val: u8,
     entry: Option<&'static str>,
@@ -62,8 +62,9 @@ impl Mock {
     }
 }
 
-const RADIO: [(&str, &str); 5] = [("Squelch", "3"), ("Step", "12.5K"), ("TX power", "LOW"), ("Bandwidth", "NARROW"), ("Key beep", "ON")];
-const DISPLAY: [(&str, &str); 4] = [("Theme", "GREY"), ("RX view", "BAR"), ("Status bar", "VOLT"), ("Backlight", "15S")];
+const RADIO: [(&str, &str); 9] = [("Squelch", "3"), ("Step", "12.5K"), ("TX power", "LOW"), ("Bandwidth", "NARROW"), ("RX tone", "OFF"), ("TX tone", "88.5"), ("Shift", "-"), ("Offset", "0.600"), ("Key beep", "ON")];
+const DISPLAY: [(&str, &str); 4] = [("Backlight", "GREEN"), ("RX view", "BAR"), ("Status bar", "VOLT"), ("Light time", "15S")];
+const CH: [(&str, u32); 11] = [("CALL-2M", 145_500_000), ("RPT-HILL", 145_600_000), ("APRS", 144_800_000), ("SIMPLEX-2", 145_525_000), ("UHF CALL", 433_500_000), ("RPT-70CM", 438_725_000), ("PMR 1", 446_006_250), ("PMR 2", 446_018_750), ("1.25M CALL", 223_500_000), ("MARINE 16", 156_800_000), ("", 145_350_000)];
 const WX: [u32; 7] = [162_550_000, 162_400_000, 162_475_000, 162_425_000, 162_450_000, 162_500_000, 162_525_000];
 
 impl Src for Mock {
@@ -85,27 +86,43 @@ impl Src for Mock {
             Page::Edit => ["SAVE", "CHANGE", "CANCEL"],
             Page::Rx => ["", "SQL OPEN", ""],
             Page::Tx => ["", "RELEASE PTT", ""],
+            Page::Scan => ["PAUSE", "DIRECTION", "STOP"],
+            Page::Fm => ["PRESET", "*/# SEEK", "EXIT"],
+            Page::Dtmf => ["SEND", "", "CLEAR"],
+            Page::Timer => ["STOP", "* LAP", "RESET"],
+            Page::Spectrum => ["TUNE", "*/# SPAN", "BACK"],
         }
     }
     fn toast(&self) -> Option<&'static str> { self.toast }
     fn vfo(&self, i: u8) -> Vfo {
         let entry = if i == 0 { self.entry.map(|e| { let mut b: Buf<8> = Buf::new(); b.s(e); b }) } else { None };
+        let mut name: Buf<12> = Buf::new();
+        let mut mode: Buf<8> = Buf::new();
+        let mut tone: Buf<12> = Buf::new();
+        let mut shift: Buf<8> = Buf::new();
+        if i == 0 {
+            name.s("RPT-HILL"); mode.s("CH 002"); tone.s("88.5"); shift.s("-0.600");
+        } else {
+            name.s("70CM"); mode.s("VFO");
+        }
         Vfo {
-            side: ["A", "B"][i as usize], active: i == 0, hz: [145_500_000, 433_500_000][i as usize], entry,
-            name: ["2M", "70CM"][i as usize], mode: "VFO", power: 0, wide: false, step: "12.5K",
+            side: ["A", "B"][i as usize], active: i == 0, hz: [145_600_000, 433_500_000][i as usize], entry,
+            name, mode, power: [2, 0][i as usize], wide: i == 0, step: ["", "12.5K"][i as usize], tone, shift,
             meter: if i == 0 { self.rx } else { None },
         }
     }
     fn menu_idx(&self) -> u8 { self.menu }
     fn list(&self) -> ListInfo {
         match self.list {
-            0 => ListInfo { title: "RADIO SET", len: 5, cur: self.cur, num_w: 16 },
-            1 => ListInfo { title: "DISPLAY", len: 4, cur: self.cur, num_w: 16 },
-            2 => ListInfo { title: "WEATHER", len: 7, cur: self.cur, num_w: 24 },
-            _ => ListInfo { title: "INFO", len: 7, cur: 0xFF, num_w: 0 },
+            0 => ListInfo { title: "RADIO SET", right: Buf::new(), len: 9, cur: self.cur, num_w: 16 },
+            1 => ListInfo { title: "DISPLAY", right: Buf::new(), len: 4, cur: self.cur, num_w: 16 },
+            2 => ListInfo { title: "WEATHER", right: Buf::new(), len: 7, cur: self.cur, num_w: 24 },
+            4 => ListInfo { title: "CHANNELS", right: Buf::new(), len: 12, cur: self.cur, num_w: 24 },
+            5 => { let mut r: Buf<12> = Buf::new(); r.s("@00F000"); ListInfo { title: "NOR", right: r, len: 7, cur: NO_CUR, num_w: 0 } }
+            _ => ListInfo { title: "INFO", right: Buf::new(), len: 7, cur: NO_CUR, num_w: 0 },
         }
     }
-    fn row(&self, i: u8) -> Row {
+    fn row(&self, i: u16) -> Row {
         let mut r = Row::default();
         match self.list {
             0 | 1 => {
@@ -118,8 +135,19 @@ impl Src for Mock {
                 r.label.u(f / 1_000_000, 3).ch(b'.').u((f / 1000) % 1000, 3).s(" MHz");
                 if i == 0 { r.val.s("TUNED"); }
             }
+            4 => {
+                if i == 0 { r.num.s("+"); r.label.s("Store A here"); return r; }
+                let (n, f) = CH[(i as usize - 1) % 11];
+                r.num.u(i as u32, 3); r.label.s(if n.is_empty() { "2M" } else { n });
+                r.val.u(f / 1_000_000, 3).ch(b'.').u((f / 1000) % 1000, 3);
+            }
+            5 => {
+                let a = 0xF000 + i as u32 * 4;
+                r.label.s("00F0").u(a % 256 / 16, 1).s(["0","4","8","C"][(i % 4) as usize]);
+                r.val.s(["DC DC DC C8", "DC DC DC DC", "DC DC DC D2", "D2 00 00 00", "DC DC DC DC", "DC DC DC DC", "DC DC DC DC"][i as usize]);
+            }
             _ => {
-                let (l, v) = [("Model", "UV-5RH"), ("Firmware", "0.2.0"), ("Build", "a1b2c3d"), ("RF chip", "4829"), ("Calibration", "OK"), ("Battery", "8.12V"), ("Uptime", "0:12:03")][i as usize];
+                let (l, v) = [("Model", "UV-5RH"), ("Firmware", "0.3.0"), ("Build", "a1b2c3d"), ("RF chip", "4829"), ("Calibration", "OK"), ("Battery", "8.12V"), ("Uptime", "0:12:03")][i as usize];
                 r.label.s(l); r.val.s(v);
             }
         }
@@ -132,11 +160,21 @@ impl Src for Mock {
             EditInfo { num: 1, code: "SQL", name: "Squelch level", val, desc: "Mutes noise until a signal opens it", n: 10, cur: self.edit_val }
         } else {
             val.s(theme::THEME_NAMES[self.edit_val as usize]);
-            EditInfo { num: 1, code: "THEME", name: "Colour theme", val, desc: "Screen colour, like an LCD backlight tint", n: 5, cur: self.edit_val }
+            EditInfo { num: 1, code: "THEME", name: "Backlight colour", val, desc: "Screen tint, like an LCD backlight", n: 8, cur: self.edit_val }
         }
     }
     fn rx(&self) -> RxInfo { RxInfo { side: "A", hz: 145_500_000, name: "2M", segs: 10, dbm: -85, monitor: false } }
     fn tx(&self) -> TxInfo { TxInfo { side: "A", hz: 145_500_000, name: "2M", power: 0, elapsed_s: 12, tot_s: 180 } }
+    fn scan(&self) -> ScanInfo { ScanInfo { hz: 145_312_500, ch: None, status: "SCANNING 12.5K", lo_hz: 144_000_000, hi_hz: 146_000_000, up: true, hits: [145_500_000, 144_800_000, 0], nhits: 2 } }
+    fn fm(&self) -> FmInfo { FmInfo { f: 985, presets: [889, 924, 985, 1042], preset: 2 } }
+    fn dtmf(&self) -> Buf<16> { let mut b: Buf<16> = Buf::new(); b.s("*123#"); b }
+    fn timer(&self) -> TimerInfo { TimerInfo { ms: 12_400, running: true, laps: [9_800, 5_100], nlaps: 2 } }
+    fn spectrum(&self) -> SpecInfo {
+        let mut l = [0u8; 40];
+        for k in 0..40 { l[k] = (8 + (k * 7 % 5) * 2) as u8; }
+        l[20] = 60; l[19] = 30; l[21] = 28; l[31] = 40;
+        SpecInfo { center_hz: 145_500_000, step_hz: 12_500, levels: l }
+    }
 }
 
 fn save(name: &str, m: &Mock) {
@@ -176,8 +214,15 @@ fn main() {
     save("12_info", &Mock { list: 3, ..Mock::new(Page::List) });
     save("13_rx_full", &Mock { rx: Some(10), ..Mock::new(Page::Rx) });
     save("14_tx", &Mock::new(Page::Tx));
-    save("15_toast", &Mock { toast: Some("SPECTRUM: NOT YET"), menu: 12, ..Mock::new(Page::Menu) });
-    for t in 1..5u8 {
-        save(&format!("16_home_theme{t}"), &Mock { theme: t, uptime: t == 4, torch: t == 4, ..home.clone() });
+    save("15_toast", &Mock { toast: Some("FREQ COPY: NOT YET"), menu: 3, ..Mock::new(Page::Menu) });
+    save("16_channels", &Mock { list: 4, cur: 2, ..Mock::new(Page::List) });
+    save("17_scan", &Mock::new(Page::Scan));
+    save("18_fm", &Mock::new(Page::Fm));
+    save("19_dtmf", &Mock::new(Page::Dtmf));
+    save("20_timer", &Mock::new(Page::Timer));
+    save("21_spectrum", &Mock::new(Page::Spectrum));
+    save("22_nor", &Mock { list: 5, ..Mock::new(Page::List) });
+    for t in 1..8u8 {
+        save(&format!("3{t}_home_theme{t}"), &Mock { theme: t, uptime: t == 7, torch: t == 7, ..home.clone() });
     }
 }

@@ -2,7 +2,7 @@
 
 Custom firmware for the Baofeng UV-5RH, NRF variant (AT32F421 MCU, FD6818B RF chip). It's written in Rust.
 
-**Status (2026-12-13):** v0.2.0 (UI rebuilt to match the monochrome design) builds to about 38 KB of the 60 KB limit. **It is not yet tested on the radio.** Follow `docs/FIRST_FLASH.md`.
+**Status (2026-12-13):** v0.3.0 builds to about 56 KB of the 60 KB limit. v0.2.0 was flashed and runs; **v0.3.0 is not yet tested on the radio.** Follow `docs/FIRST_FLASH.md`.
 
 ## MVP scope (agreed 2026-12-13)
 - **UI:** monochrome design first. The "modern" design comes in a later version.
@@ -19,21 +19,17 @@ make                              # must end with ROUNDTRIP_OK
 make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 ```
 
-## What's in v0.2.0
-- **UI matches the monochrome design** (Screen.dc.html, 480x384 canvas = 3x the 160x128 panel):
-  - Pixel fonts generated from the design's fonts: Silkscreen for labels and VT323 for numbers (`tools/ui/gen_fonts.py`).
-  - Menu icons rasterized from the design's SVGs (`tools/ui/gen_icons.js`).
-  - Status bar (signal bars, power tag, MON/TORCH tags, lock, battery, voltage or uptime), title pill, 3-slot softkey bar, toasts.
-- **Colour themes:** Menu > DISPLAY > Theme. GREY, BLUE, SAND and GREEN are the design's four tints; NIGHT is a dark variant from the same palette rule. The screen previews the theme live while you choose.
-- **Home:** VFO A and B boxes like the design, with a big frequency, band name and tags. While receiving, the active box shows a 15-segment S-meter (or the full-screen RX page, if chosen in DISPLAY > RX view).
-- **Menu:** 3x2 icon tiles, 13 items over 3 pages: CHANNEL, SCAN, RADIO, DISPLAY, FM, WEATHER, COPY, DTMF, TIMER, INFO, DEV, TORCH, SPECTRUM. Working now: RADIO, DISPLAY, WEATHER, INFO and TORCH. The rest show "NOT YET".
-- **Settings lists and edit screen** in the design's style: RADIO SET (squelch, step, TX power, bandwidth, key beep) and DISPLAY (theme, RX view, status bar, backlight).
-- **TX page:** inverted panel with power bar and time-out bar.
-- **Keys:**
-  - Home: digits enter a frequency (MENU enters, `*` deletes, EXIT clears). UP/DOWN tune. A/B switches VFO A/B. BAND cycles 145.500 / 223.500 / 433.500. `#` cycles power, hold `#` to lock/unlock. Side 1 is monitor, side 2 is the torch.
-  - Menu: UP/DOWN move, `*`/`#` change page, 1-6 open a tile, MENU opens, EXIT goes back.
-  - Lists: UP/DOWN, MENU edits (or tunes, in Weather), EXIT back. Edit: UP/DOWN change, MENU saves, EXIT cancels.
-- **Unchanged from v0.1.0:** TX only on 144-146 and 430-440 MHz with valid PA calibration and a 180 s time-out; settings in a CRC-checked, wear-levelled record at NOR 0x9000 (v0.1 settings carry over); read-only PC link for `make dump-cal` / `make dump-nor`; hard write-guard on the calibration sector.
+## What's in v0.3.0
+- **Channel memory (stock layout, 1000 slots at NOR 0x0000):** your existing channels show up as-is. V/M switches VFO/channel mode per side, UP/DOWN steps through programmed channels, digits jump to a channel number. CHANNEL in the menu lists them, stores the active VFO to the first free slot, and deletes (`*` twice). Unknown stock fields are preserved on write.
+- **More stock features:** CTCSS/DCS RX and TX tones, repeater shift and offset, VFO/channel scan, FM broadcast radio with 4 presets and seek, DTMF sending, stopwatch, spectrum view, NOR hex viewer.
+- **Backlight colours** match the design's 8 swatches (grey, green, amber, orange, blue, ice, unlit, blue negative).
+- **Fixes:** key beep only on press; "NOT YET" toast no longer flickers or hides behind tiles.
+- New settings record (`MRX2`): Marex settings reset once on upgrade.
+- `tools/channels.py <nor dump>` lists the channels in a dump.
+
+## What was in v0.2.0
+- UI rebuilt from the monochrome design (Silkscreen/VT323 pixel fonts, design icons, status bar, title pill, softkeys, toasts), settings lists and edit screens, TX page.
+- TX only on 144-146 and 430-440 MHz with valid PA calibration and a 180 s time-out; settings in a CRC-checked wear-levelled record at NOR 0x9000; read-only PC link; hard write-guard on the calibration sector.
 
 ## Previewing the UI on a PC
 `make preview` renders every screen into `build/preview/` using the same `firmware/src/ui/` code as the radio, with mock data from `tools/ui-preview`.
@@ -48,6 +44,7 @@ make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 | `make cps-ping` / `make dump-cal` / `make dump-nor` | These talk to the CFW's programming mode: handshake, calibration dump, 2-pass full NOR dump |
 | `make preview` | Render all UI screens to PNG on the PC |
 | `tools/unbf.py` | Decrypt vendor .BF files |
+| `python3 tools/channels.py dumps/nor_a.bin` | List the channels stored in a NOR dump |
 
 Code origins and licenses are in `UPSTREAM.md`. The project is GPL-3.0.
 

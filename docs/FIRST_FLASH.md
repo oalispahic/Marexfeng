@@ -1,30 +1,39 @@
-# First flash of Marex MVP: test checklist
+# Flash and test Marex v0.3.0
 
-Before you start, make sure **your NOR dumps (`cal_F000.bin`, `nor_a.bin`) are safe off the server.** This firmware never writes 0xF000–0xFFFF (the driver blocks it), but it does write its own settings record at 0x9000.
+Before you start, make sure **your NOR dumps (`cal_F000.bin`, `nor_a.bin`) are safe off the server.** This firmware never writes 0xF000–0xFFFF (the driver blocks it). It writes only its own settings record (0x9000), the channel sectors (0x0000–0x7FFF) when you store or delete a channel, and the scratch sector 0xD000.
 
-1. Run `make` and check that it prints `ROUNDTRIP_OK` (the app is about 38 KB). `make preview` shows every screen on the PC first, so you know what to expect.
-2. Enter flash mode, then run `make ping PORT=/dev/ttyUSB0` followed by `make flash PORT=/dev/ttyUSB0`.
-3. **Boot screen:** `M A R E X`, big `UV-5RH`, the version, then `RF 4829 OK  CAL OK`.
-   - If it shows `??` or `NO CAL`, stop and report it. TX is refused without calibration anyway.
-4. **Home screen:** light grey background like the design. Status bar (signal bars, power tag, battery, voltage), VFO A box `145.500 00` and VFO B box `433.500 00`, softkeys MENU / TUNE.
-   - **Check the colours:** the background should be light grey and the text near-black. If they look swapped (dark or bluish-orange), tell me: the panel may use BGR order.
-5. **Receive:** use a busy frequency or a second radio on low power. The S-meter appears at the bottom of the A box, the signal bars fill, and audio plays.
-   - **Side key 1** (MONI) forces audio open.
-   - **Squelch** 0–9 is in the menu.
-6. **Keys:**
-   - Digits enter a frequency: `145500` tunes to 145.500. `*` deletes a digit, MENU applies a shorter entry.
-   - **UP/DOWN** steps the frequency by the step size.
-   - `#` cycles the TX power, `A/B` switches VFO A/B, BAND jumps 145.5 / 223.5 / 433.5, and side key 2 toggles the torch.
-   - Hold `#` to lock the keypad, and hold it again to unlock.
-7. **Menu** (MENU key): 3x2 icon tiles over 3 pages (`*`/`#` change page, 1-6 open a tile).
-   - RADIO: squelch, step, TX power, bandwidth, key beep. DISPLAY: theme, RX view (BAR/FULL), status bar (VOLT/UPTIME), backlight.
-   - DISPLAY > Theme previews each colour live; MENU saves, EXIT cancels.
-   - WEATHER tunes NOAA WX1-7; INFO shows firmware, RF chip, calibration, battery, uptime; TORCH toggles the torch.
-   - The other tiles show `NOT YET`. Settings are saved 3 s after a change.
-8. **TX test: antenna or dummy load attached, LOW power, short press.**
-   - Allowed only in 144–146 and 430–440 MHz, and only when the PA calibration entry exists. Anywhere else it shows `TX: OUT OF BAND`.
-   - The time-out timer is 180 s.
-   - Check on a second radio or an SDR that the carrier is on frequency.
-9. **PC link:** with the radio on, `make cps-ping` should show the ACK and the screen should show "PC LINK". `make dump-cal` should give the **same sha256** as your earlier `cal_F000.bin`.
+v0.3 uses a new settings record (`MRX2`), so the Marex settings reset to defaults once. Your channels are not touched.
 
-If anything misbehaves, re-enter flash mode and flash the previous firmware (UV5RH_CFW `make flash`). The bootloader is untouched, so you can always go back.
+1. `make` must print `ROUNDTRIP_OK` (the app is about 56 of 60 KB). `make preview` renders every screen on the PC.
+2. Enter flash mode, then `make ping PORT=/dev/ttyUSB0` and `make flash PORT=/dev/ttyUSB0`.
+3. **Check your old channels first:** `python3 tools/channels.py dumps/nor_a.bin` lists what is stored. On the radio, press **V/M** and those channels should show as `CH 001` etc. with their names.
+
+## Keys on Home
+| Key | Action |
+|---|---|
+| 0-9 | VFO: type a frequency (`145500`). MR: type a 3-digit channel number |
+| `*` (in entry) | delete digit; MENU applies a short entry |
+| UP / DOWN | step frequency (VFO) or next/previous programmed channel (MR) |
+| V/M | toggle VFO / channel mode for the active side |
+| A/B | switch side A/B |
+| BAND | jump 145.5 / 223.5 / 433.5 (back to VFO) |
+| `#` | cycle TX power (VFO only; channels keep their own power) |
+| hold `#` | keypad lock |
+| `*` | start scan (VFO: whole band; MR: programmed channels) |
+| Side 1 / Side 2 | monitor / torch |
+
+## Menu (MENU key, `*`/`#` page, 1-6 open)
+- **CHANNEL:** list of all stored channels. MENU on `+ Store A here` saves the active VFO (frequency, tones, shift, power, bandwidth) to the first free slot. MENU on a channel loads it. `*` twice deletes.
+- **SCAN:** MENU pause/resume, UP/DOWN direction, EXIT stop. Holds 3 s on a signal; the last 3 hits are listed.
+- **RADIO:** squelch, step, TX power, bandwidth, RX tone, TX tone (CTCSS + DCS), shift (+/-), offset, key beep.
+- **DISPLAY:** backlight colour (the 8 design swatches: grey, green, amber, orange, blue, ice, unlit, blue negative), RX view, status bar, light time.
+- **FM:** UP/DOWN 0.1 MHz, `*`/`#` seek, 1-4 presets, MENU next preset, hold 0 saves the preset. EXIT returns to the radio.
+- **WEATHER:** NOAA WX1-7. **DTMF:** type digits, MENU transmits them. **TIMER:** stopwatch with laps.
+- **INFO**, **DEV** (NOR hex viewer, read only), **TORCH**, **SPECTRUM** (40 bins around the active frequency, `*`/`#` span, MENU tunes to the peak).
+- **COPY** still shows `NOT YET`.
+
+## TX test (antenna or dummy load, LOW power, short press)
+- Allowed only in 144–146 and 430–440 MHz and only with PA calibration. Time-out 180 s.
+- Test a CTCSS tone and a repeater shift against a second radio or SDR.
+
+If anything misbehaves, re-enter flash mode and flash the previous firmware. The bootloader is untouched.

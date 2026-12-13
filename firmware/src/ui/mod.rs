@@ -46,6 +46,11 @@ pub enum Page {
     Edit,
     Rx,
     Tx,
+    Scan,
+    Fm,
+    Dtmf,
+    Timer,
+    Spectrum,
 }
 
 pub struct Status {
@@ -68,11 +73,18 @@ pub struct Vfo {
     pub hz: u32,
     /// Digits typed so far when entering a frequency on this side.
     pub entry: Option<Buf<8>>,
-    pub name: &'static str,
-    pub mode: &'static str,
+    /// Band name, or the channel name.
+    pub name: Buf<12>,
+    /// "VFO" or "CH 012".
+    pub mode: Buf<8>,
     pub power: u8,
     pub wide: bool,
+    /// Step tag ("12.5K") in VFO mode; empty in channel mode.
     pub step: &'static str,
+    /// Tone tag ("88.5", "D023N"), empty when off.
+    pub tone: Buf<12>,
+    /// Shift tag ("+0.600"), empty for simplex.
+    pub shift: Buf<8>,
     /// Some(S-meter segments 0..=15) while receiving with the RSSI bar view.
     pub meter: Option<u8>,
 }
@@ -86,11 +98,47 @@ pub struct Row {
 
 pub struct ListInfo {
     pub title: &'static str,
-    pub len: u8,
-    /// Selected row, or 0xFF for a read-only list.
-    pub cur: u8,
+    /// Right side of the title when the list has no cursor (e.g. an address).
+    pub right: Buf<12>,
+    pub len: u16,
+    /// Selected row, or NO_CUR for a read-only list.
+    pub cur: u16,
     /// Width of the number column in pixels (0 = none).
     pub num_w: u8,
+}
+
+pub const NO_CUR: u16 = 0xFFFF;
+
+pub struct ScanInfo {
+    pub hz: u32,
+    pub ch: Option<u16>,
+    pub status: &'static str,
+    pub lo_hz: u32,
+    pub hi_hz: u32,
+    pub up: bool,
+    pub hits: [u32; 3],
+    pub nhits: u8,
+}
+
+pub struct FmInfo {
+    /// 0.1 MHz units.
+    pub f: u16,
+    pub presets: [u16; 4],
+    pub preset: u8,
+}
+
+pub struct TimerInfo {
+    pub ms: u32,
+    pub running: bool,
+    pub laps: [u32; 2],
+    pub nlaps: u8,
+}
+
+pub struct SpecInfo {
+    pub center_hz: u32,
+    pub step_hz: u32,
+    /// 0..=80 per bin (dB above -130 dBm).
+    pub levels: [u8; 40],
 }
 
 pub struct EditInfo {
@@ -130,10 +178,15 @@ pub trait Src {
     fn vfo(&self, i: u8) -> Vfo;
     fn menu_idx(&self) -> u8;
     fn list(&self) -> ListInfo;
-    fn row(&self, i: u8) -> Row;
+    fn row(&self, i: u16) -> Row;
     fn edit(&self) -> EditInfo;
     fn rx(&self) -> RxInfo;
     fn tx(&self) -> TxInfo;
+    fn scan(&self) -> ScanInfo;
+    fn fm(&self) -> FmInfo;
+    fn dtmf(&self) -> Buf<16>;
+    fn timer(&self) -> TimerInfo;
+    fn spectrum(&self) -> SpecInfo;
 }
 
 /// Menu entries in the design's order (+ SPECTRUM, which Omar asked for).
@@ -300,6 +353,49 @@ where
     }
 }
 
+/// Like `region`, but nothing inside `mask` reaches the panel.
+fn region_masked<D, F>(d: &mut D, key: &mut u32, mask: Option<Rectangle>, f: F)
+where
+    D: DrawTarget<Color = Rgb565>,
+    F: Fn(&mut T),
+{
+    let Some(m) = mask else {
+        return region(d, key, f);
+    };
+    let mut h = Hasher(0x811C_9DC5);
+    f(&mut h as &mut T);
+    if h.0 != *key {
+        *key = h.0;
+        let mut w = Masked(d, m);
+        f(&mut w as &mut T);
+    }
+}
+
+struct Masked<'a, D: ?Sized>(&'a mut D, Rectangle);
+
+impl<D: DrawTarget<Color = Rgb565> + ?Sized> DrawTargetRgb for Masked<'_, D> {
+    fn fill_solid_(&mut self, a: &Rectangle, c: Rgb565) {
+        if a.intersection(&self.1).is_zero_sized() {
+            self.0.fill_solid(a, c).ok();
+        } else {
+            let m = self.1;
+            self.0.draw_iter(a.points().filter(|p| !m.contains(*p)).map(|p| Pixel(p, c))).ok();
+        }
+    }
+    fn fill_contiguous_(&mut self, a: &Rectangle, c: &mut dyn Iterator<Item = Rgb565>) {
+        if a.intersection(&self.1).is_zero_sized() {
+            self.0.fill_contiguous(a, c).ok();
+        } else {
+            let m = self.1;
+            self.0.draw_iter(a.points().zip(c).filter(|(p, _)| !m.contains(*p)).map(|(p, c)| Pixel(p, c))).ok();
+        }
+    }
+    fn draw_iter_(&mut self, px: &mut dyn Iterator<Item = Pixel<Rgb565>>) {
+        let m = self.1;
+        self.0.draw_iter(px.filter(|Pixel(p, _)| !m.contains(*p))).ok();
+    }
+}
+
 /// Object-safe wrapper so region closures take one concrete target type.
 pub trait DrawTargetRgb {
     fn fill_solid_(&mut self, a: &Rectangle, c: Rgb565);
@@ -401,21 +497,29 @@ pub fn draw<D: DrawTarget<Color = Rgb565>, S: Src>(d: &mut D, s: &S, st: &mut Ui
     region(d, &mut st.status, |t| draw_status(t, &p, &s.status()));
     region(d, &mut st.title, |t| draw_title(t, &p, s, page));
 
-    // A toast covers part of the body: when it changes, repaint what's under it.
+    // The toast floats over the body. Body parts are drawn with the toast's
+    // rectangle masked out, so they can never paint over it (no flicker).
+    let toast = s.toast();
     let mut th_ = Hasher(1);
-    if let Some(m) = s.toast() {
+    if let Some(m) = toast {
         for b in m.bytes() {
             th_.mix(b as u32);
         }
     }
-    if th_.0 != st.toast {
-        st.toast = th_.0;
+    let changed = th_.0 != st.toast;
+    st.toast = th_.0;
+    if changed && toast.is_none() {
+        // gone: clear its box, then let every body part repaint
+        fill(d, TOAST.0 - 1, TOAST.1 - 1, TOAST.2 + 2, TOAST.3 + 2, p.bg);
         st.parts = [0; PARTS];
     }
+    let mask = toast.map(|_| {
+        Rectangle::new(Point::new(TOAST.0 - 1, TOAST.1 - 1), Size::new(TOAST.2 as u32 + 2, TOAST.3 as u32 + 2))
+    });
     for i in 0..parts(page) {
-        region(d, &mut st.parts[i], |t| draw_part(t, &p, s, page, i));
+        region_masked(d, &mut st.parts[i], mask, |t| draw_part(t, &p, s, page, i));
     }
-    if let Some(m) = s.toast() {
+    if let (true, Some(m)) = (changed, toast) {
         let mut w = Wrap(d);
         draw_toast(&mut w as &mut T, &p, m);
     }
@@ -430,6 +534,11 @@ fn parts(page: Page) -> usize {
         Page::Edit => 1,
         Page::Rx => 3,
         Page::Tx => 4,
+        Page::Scan => 3,
+        Page::Fm => 3,
+        Page::Dtmf => 1,
+        Page::Timer => 2,
+        Page::Spectrum => 2,
     }
     .min(PARTS)
 }
@@ -442,6 +551,11 @@ fn draw_part<S: Src>(t: &mut T, p: &Palette, s: &S, page: Page, i: usize) {
         Page::Edit => draw_edit(t, p, &s.edit()),
         Page::Rx => draw_rx(t, p, &s.rx(), i),
         Page::Tx => draw_tx(t, p, &s.tx(), i),
+        Page::Scan => draw_scan(t, p, &s.scan(), i),
+        Page::Fm => draw_fm(t, p, &s.fm(), i),
+        Page::Dtmf => draw_dtmf(t, p, &s.dtmf()),
+        Page::Timer => draw_timer(t, p, &s.timer(), i),
+        Page::Spectrum => draw_spec(t, p, &s.spectrum(), i),
     }
 }
 
@@ -502,9 +616,45 @@ fn draw_title<S: Src>(t: &mut T, p: &Palette, s: &S, page: Page) {
         Page::List => {
             let li = s.list();
             c.s(li.title);
-            if li.cur != 0xFF {
-                r.u(li.cur as u32 + 1, 2).ch(b'/').u(li.len as u32, 2);
+            if li.cur != NO_CUR {
+                let w = if li.len > 99 { 3 } else { 2 };
+                r.u(li.cur as u32 + 1, w).ch(b'/').u(li.len as u32, w);
+            } else {
+                r.s(li.right.as_str());
             }
+        }
+        Page::Scan => {
+            let sc = s.scan();
+            l.s(if sc.ch.is_some() { "MR" } else { "VFO" });
+            c.s("SCAN");
+            r.s(if sc.up { "UP" } else { "DOWN" });
+        }
+        Page::Fm => {
+            let f = s.fm();
+            c.s("FM RADIO");
+            if f.presets[f.preset as usize % 4] == f.f {
+                r.ch(b'P').u(f.preset as u32 + 1, 1);
+            }
+        }
+        Page::Dtmf => {
+            c.s("DTMF");
+            r.u(s.dtmf().as_str().len() as u32, 1).s("/16");
+        }
+        Page::Timer => {
+            c.s("STOPWATCH");
+        }
+        Page::Spectrum => {
+            let sp = s.spectrum();
+            c.s("SPECTRUM");
+            let k = sp.step_hz / 10;
+            r.u(k / 100, 1);
+            if k % 100 != 0 {
+                r.ch(b'.').u(k % 100 / 10, 1);
+                if k % 10 != 0 {
+                    r.u(k % 10, 1);
+                }
+            }
+            r.s("K");
         }
         Page::Edit => {
             let e = s.edit();
@@ -535,9 +685,11 @@ fn draw_foot(t: &mut T, p: &Palette, k: &[&str; 3]) {
     text_right(t, &SILK, k[2], W - 3, y, p.ink, p.bg);
 }
 
+/// Toast box (x, y, w, h): design left/right 60 px, top 156 px.
+const TOAST: (i32, i32, i32, i32) = (20, 52, W - 40, 15);
+
 fn draw_toast(t: &mut T, p: &Palette, m: &str) {
-    // design: left/right 60 px, top 156 px, 3 px bg ring
-    let (x, y, w, h) = (20, 52, W - 40, 15);
+    let (x, y, w, h) = TOAST;
     rbox(t, x - 1, y - 1, w + 2, h + 2, 2, Some(p.bg), p.ink);
     text_center(t, &SILK, m, W / 2, y + 4, p.bg, p.ink);
 }
@@ -553,19 +705,26 @@ fn draw_vfo(t: &mut T, p: &Palette, v: &Vfo, i: i32) {
     // badge + name + mode
     rbox(t, x + 3, y + 3, 9, 9, 1, None, if v.active { p.ink } else { p.mid });
     text_center(t, &SILK, v.side, x + 8, y + 4, p.bg, if v.active { p.ink } else { p.mid });
-    text(t, &SILK, v.name, x + 16, y + 4, fg, p.bg);
-    text_right(t, &SILK, v.mode, x + w - 4, y + 4, fg, p.bg);
+    text(t, &SILK, v.name.as_str(), x + 16, y + 4, fg, p.bg);
+    text_right(t, &SILK, v.mode.as_str(), x + w - 4, y + 4, fg, p.bg);
     // frequency (or entry)
     let fy = y + 16;
     match &v.entry {
         Some(e) => {
             let mut b: Buf<10> = Buf::new();
             let digits = e.as_str().as_bytes();
-            for k in 0..6 {
-                if k == 3 {
-                    b.ch(b'.');
+            if v.mode.as_str().starts_with("CH") {
+                b.s("CH ");
+                for k in 0..3 {
+                    b.ch(*digits.get(k).unwrap_or(&b'_'));
                 }
-                b.ch(*digits.get(k).unwrap_or(&b'_'));
+            } else {
+                for k in 0..6 {
+                    if k == 3 {
+                        b.ch(b'.');
+                    }
+                    b.ch(*digits.get(k).unwrap_or(&b'_'));
+                }
             }
             fill(t, x + 2, fy, w - 4, BIG.h as i32, p.bg);
             text_right(t, &BIG, b.as_str(), x + w - 4 - 15, fy, fg, p.bg);
@@ -581,7 +740,15 @@ fn draw_vfo(t: &mut T, p: &Palette, v: &Vfo, i: i32) {
             let mut tx = x + 4;
             tx = tag(t, ["L", "M", "H"][v.power as usize % 3], tx, ty, tb, fg, p.bg) + 2;
             tx = tag(t, if v.wide { "W" } else { "N" }, tx, ty, tb, fg, p.bg) + 2;
-            tag(t, v.step, tx, ty, tb, fg, p.bg);
+            if !v.step.is_empty() {
+                tx = tag(t, v.step, tx, ty, tb, fg, p.bg) + 2;
+            }
+            if !v.tone.as_str().is_empty() {
+                tx = tag(t, v.tone.as_str(), tx, ty, tb, fg, p.bg) + 2;
+            }
+            if !v.shift.as_str().is_empty() {
+                tag(t, v.shift.as_str(), tx, ty, tb, fg, p.bg);
+            }
         }
     }
 }
@@ -631,14 +798,15 @@ fn draw_tile(t: &mut T, p: &Palette, cur: u8, i: u8) {
 // ---------------------------------------------------------------------------
 // Lists (settings, weather, info): 7 rows of 12 px.
 
-const ROWS: u8 = 7;
+const ROWS: u16 = 7;
 const ROW_H: i32 = 12;
 
-fn list_top(li: &ListInfo) -> u8 {
-    if li.cur == 0xFF || li.len <= ROWS {
+/// First visible row for a list of `len` rows with cursor `cur`.
+pub fn list_top(len: u16, cur: u16) -> u16 {
+    if cur == NO_CUR || len <= ROWS {
         return 0;
     }
-    li.cur.saturating_sub(3).min(li.len - ROWS)
+    cur.saturating_sub(3).min(len - ROWS)
 }
 
 fn draw_list_part<S: Src>(t: &mut T, p: &Palette, s: &S, i: usize) {
@@ -651,14 +819,14 @@ fn draw_list_part<S: Src>(t: &mut T, p: &Palette, s: &S, i: usize) {
             let (y0, h) = (BODY_Y + 2, ROWS as i32 * ROW_H);
             fill(t, W - 6, y0, 3, h, p.bg);
             fill(t, W - 5, y0, 1, h, p.soft);
-            let top = list_top(&li) as i32;
+            let top = list_top(li.len, li.cur) as i32;
             let th = (h * ROWS as i32 / li.len as i32).max(4);
             let ty = y0 + h * top / li.len as i32;
             fill(t, W - 6, ty, 3, th, p.ink);
         }
         return;
     }
-    let idx = list_top(&li) + i as u8;
+    let idx = list_top(li.len, li.cur) + i as u16;
     let y = BODY_Y + 2 + i as i32 * ROW_H;
     if idx >= li.len {
         fill(t, 3, y, right - 3, ROW_H, p.bg);
@@ -817,6 +985,199 @@ fn draw_tx(t: &mut T, p: &Palette, x: &TxInfo, i: usize) {
             text_center(t, &VT, b.as_str(), W / 2, y + 11, ink, bg);
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scan, FM, DTMF, stopwatch, spectrum.
+
+fn mhz3(hz: u32, b: &mut Buf<16>) {
+    b.u(hz / 1_000_000, 1).ch(b'.').u((hz / 1000) % 1000, 3);
+}
+
+fn draw_scan(t: &mut T, p: &Palette, sc: &ScanInfo, i: usize) {
+    match i {
+        0 => {
+            fill(t, 0, BODY_Y, W, 28, p.bg);
+            big_freq_center(t, sc.hz, W / 2, BODY_Y + 3, p.ink, p.bg);
+            text_center(t, &SILK, sc.status, W / 2, BODY_Y + 20, p.ink, p.bg);
+        }
+        1 => {
+            // range bar with position marker (design: 21 px bar, ticks every 24 px)
+            let y = BODY_Y + 31;
+            fill(t, 0, y - 1, W, 18, p.bg);
+            let (x0, w) = (5, W - 10);
+            rbox(t, x0, y, w, 7, 0, Some(p.ink), p.bg);
+            let mut k = x0 + 8;
+            while k < x0 + w - 1 {
+                fill(t, k, y + 1, 1, 5, p.soft);
+                k += 8;
+            }
+            if sc.ch.is_none() && sc.hi_hz > sc.lo_hz {
+                let span = (sc.hi_hz - sc.lo_hz) as u64;
+                let pos = ((sc.hz.saturating_sub(sc.lo_hz)) as u64 * (w as u64 - 3) / span) as i32;
+                fill(t, x0 + pos, y - 1, 3, 9, p.ink);
+            }
+            let mut lo: Buf<16> = Buf::new();
+            let mut hi: Buf<16> = Buf::new();
+            if let Some(c) = sc.ch {
+                lo.s("CH ").u(c as u32, 3);
+            } else {
+                mhz3(sc.lo_hz, &mut lo);
+                mhz3(sc.hi_hz, &mut hi);
+            }
+            text(t, &SILK, lo.as_str(), x0, y + 9, p.mid, p.bg);
+            text_right(t, &SILK, hi.as_str(), x0 + w, y + 9, p.mid, p.bg);
+        }
+        _ => {
+            let y = BODY_Y + 51;
+            fill(t, 0, y, W, FOOT_Y - y, p.bg);
+            text(t, &SILK, if sc.nhits > 0 { "LAST HITS" } else { "NO HITS YET" }, 5, y, p.mid, p.bg);
+            for k in 0..sc.nhits.min(3) as i32 {
+                let mut b: Buf<16> = Buf::new();
+                let f = sc.hits[k as usize];
+                b.u(f / 1_000_000, 1).ch(b'.').u((f / 100) % 10_000, 4);
+                text(t, &VT, b.as_str(), 5, y + 8 + k * 10, p.ink, p.bg);
+            }
+        }
+    }
+}
+
+fn draw_fm(t: &mut T, p: &Palette, f: &FmInfo, i: usize) {
+    match i {
+        0 => {
+            fill(t, 0, BODY_Y, W, 22, p.bg);
+            let mut b: Buf<8> = Buf::new();
+            b.u(f.f as u32 / 10, 1).ch(b'.').u(f.f as u32 % 10, 1);
+            let w = BIG.width(b.as_str()) + 3 + SILK.width("MHZ");
+            let x = W / 2 - w / 2;
+            let e = text(t, &BIG, b.as_str(), x, BODY_Y + 4, p.ink, p.bg);
+            text(t, &SILK, "MHZ", e + 3, BODY_Y + 11, p.ink, p.bg);
+        }
+        1 => {
+            // tuning scale 76..108 MHz, 33 ticks
+            let y = BODY_Y + 28;
+            fill(t, 0, y - 1, W, 20, p.bg);
+            let (x0, w) = (5, W - 10);
+            for k in 0..33 {
+                let x = x0 + k * (w - 1) / 32;
+                let h = if k % 4 == 0 { 8 } else { 4 };
+                fill(t, x, y + 10 - h, 1, h, p.ink);
+            }
+            let pos = (f.f as i32 - 760).clamp(0, 320) * (w - 1) / 320;
+            fill(t, x0 + pos - 1, y - 1, 2, 12, p.ink);
+            for (k, l) in ["76", "84", "92", "100", "108"].iter().enumerate() {
+                let x = x0 + k as i32 * (w - 1) / 4;
+                if k == 0 {
+                    text(t, &SILK, l, x, y + 12, p.mid, p.bg);
+                } else if k == 4 {
+                    text_right(t, &SILK, l, x + 1, y + 12, p.mid, p.bg);
+                } else {
+                    text_center(t, &SILK, l, x, y + 12, p.mid, p.bg);
+                }
+            }
+        }
+        _ => {
+            let y = BODY_Y + 52;
+            fill(t, 0, y, W, FOOT_Y - y - 1, p.bg);
+            let bw = (W - 6 - 9) / 4;
+            for k in 0..4 {
+                let x = 3 + k as i32 * (bw + 3);
+                let sel = f.presets[k] == f.f && f.preset as usize == k;
+                let (bg, fg) = if sel { (p.ink, p.bg) } else { (p.bg, p.ink) };
+                rbox(t, x, y, bw, 22, 1, Some(p.ink), bg);
+                let mut l: Buf<4> = Buf::new();
+                l.ch(b'P').u(k as u32 + 1, 1);
+                text_center(t, &SILK, l.as_str(), x + bw / 2, y + 3, fg, bg);
+                let mut b: Buf<8> = Buf::new();
+                b.u(f.presets[k] as u32 / 10, 1).ch(b'.').u(f.presets[k] as u32 % 10, 1);
+                text_center(t, &VT, b.as_str(), x + bw / 2, y + 10, fg, bg);
+            }
+        }
+    }
+}
+
+fn draw_dtmf(t: &mut T, p: &Palette, d: &Buf<16>) {
+    fill(t, 0, BODY_Y, W, FOOT_Y - BODY_Y, p.bg);
+    let y = BODY_Y + 10;
+    rbox(t, 3, y, W - 6, 32, 2, Some(p.ink), p.bg);
+    let s = d.as_str();
+    // last 12 characters fit in the box
+    let shown = &s[s.len().saturating_sub(12)..];
+    let mut b: Buf<16> = Buf::new();
+    b.s(shown).ch(b'_');
+    text_right(t, &BIG, b.as_str(), W - 8, y + 9, p.ink, p.bg);
+    text_center(t, &VT, "Keys 0-9, * and # dial", W / 2, y + 40, p.mid, p.bg);
+    text_center(t, &SILK, "MENU SENDS ON THE ACTIVE SIDE", W / 2, y + 56, p.mid, p.bg);
+}
+
+fn tsec(ms: u32, b: &mut Buf<16>) {
+    let s = ms / 1000;
+    b.u(s / 60, 2).ch(b':').u(s % 60, 2).ch(b'.').u((ms / 100) % 10, 1);
+}
+
+fn draw_timer(t: &mut T, p: &Palette, tm: &TimerInfo, i: usize) {
+    if i == 0 {
+        fill(t, 0, BODY_Y, W, 34, p.bg);
+        let mut b: Buf<16> = Buf::new();
+        tsec(tm.ms, &mut b);
+        text_center(t, &BIG, b.as_str(), W / 2, BODY_Y + 12, p.ink, p.bg);
+        return;
+    }
+    let y = BODY_Y + 38;
+    fill(t, 0, y, W, FOOT_Y - y - 1, p.bg);
+    fill(t, 6, y, W - 12, 1, p.ink);
+    for k in 0..tm.nlaps.min(2) as i32 {
+        let mut n: Buf<8> = Buf::new();
+        n.s("LAP ").u((tm.nlaps as i32 - k) as u32, 1);
+        let mut b: Buf<16> = Buf::new();
+        tsec(tm.laps[k as usize], &mut b);
+        text(t, &VT, n.as_str(), 8, y + 5 + k * 12, p.mid, p.bg);
+        text_right(t, &VT, b.as_str(), W - 8, y + 5 + k * 12, p.ink, p.bg);
+    }
+    if tm.nlaps == 0 {
+        text_center(t, &VT, if tm.running { "* takes a lap" } else { "MENU starts" }, W / 2, y + 5, p.mid, p.bg);
+    }
+}
+
+fn draw_spec(t: &mut T, p: &Palette, sp: &SpecInfo, i: usize) {
+    let (x0, y0, h) = (4, BODY_Y + 3, 62);
+    if i == 0 {
+        // 40 bars, 3 px wide + 1 gap = 160 - 8
+        for k in 0..40 {
+            let lv = (sp.levels[k] as i32 * h / 80).min(h);
+            let x = x0 + k as i32 * 4 - 0;
+            fill(t, x, y0, 3, h - lv, p.bg);
+            fill(t, x, y0 + h - lv, 3, lv, if k == 20 { p.mid } else { p.ink });
+        }
+        fill(t, x0 + 20 * 4 + 1, y0, 1, h - (sp.levels[20] as i32 * h / 80).min(h), p.soft);
+        fill(t, x0, y0 + h, W - 8, 1, p.ink);
+        return;
+    }
+    let y = y0 + h + 3;
+    fill(t, 0, y, W, FOOT_Y - y - 1, p.bg);
+    let half = sp.step_hz * 20;
+    let mut lo: Buf<16> = Buf::new();
+    let mut c: Buf<16> = Buf::new();
+    let mut hi: Buf<16> = Buf::new();
+    mhz3(sp.center_hz.saturating_sub(half), &mut lo);
+    mhz3(sp.center_hz, &mut c);
+    mhz3(sp.center_hz + half, &mut hi);
+    text(t, &SILK, lo.as_str(), x0, y, p.mid, p.bg);
+    text_center(t, &SILK, c.as_str(), W / 2, y, p.ink, p.bg);
+    text_right(t, &SILK, hi.as_str(), W - 4, y, p.mid, p.bg);
+    // peak readout
+    let (mut bi, mut bv) = (20usize, 0u8);
+    for (k, &v) in sp.levels.iter().enumerate() {
+        if v > bv {
+            bv = v;
+            bi = k;
+        }
+    }
+    let mut pk: Buf<24> = Buf::new();
+    pk.s("PEAK ");
+    let f = (sp.center_hz + bi as u32 * sp.step_hz).wrapping_sub(half);
+    pk.u(f / 1_000_000, 1).ch(b'.').u((f / 1000) % 1000, 3).s("  ").i(bv as i32 - 130).s(" dBm");
+    text_center(t, &VT, pk.as_str(), W / 2, y + 9, p.ink, p.bg);
 }
 
 // ---------------------------------------------------------------------------

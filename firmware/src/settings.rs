@@ -8,9 +8,12 @@ use crate::hal::wear_leveled::WearLeveledRegion;
 /// Same sector the bf-5rh base used for its settings; its old record (or
 /// the stock one) fails our magic/CRC check and is replaced on first save.
 const SETTINGS_ADDR: u32 = 0x9000;
-const LEN: usize = 32;
-const MAGIC: [u8; 4] = *b"MRX1";
+const LEN: usize = 48;
+const MAGIC: [u8; 4] = *b"MRX2";
 const REGION: WearLeveledRegion<LEN> = WearLeveledRegion::new(SETTINGS_ADDR, 16);
+
+/// Repeater offsets (kHz) for the VFO shift setting.
+pub const OFFSETS_KHZ: [u32; 5] = [0, 600, 1600, 5000, 7600];
 
 pub const STEPS_HZ: [u32; 6] = [5_000, 6_250, 10_000, 12_500, 25_000, 100_000];
 
@@ -34,6 +37,17 @@ pub struct Settings {
     pub active: u8,
     /// Colour theme index (ui::theme::THEMES).
     pub theme: u8,
+    /// Channel (MR) mode per VFO, and the channel slot each side shows.
+    pub mr: [bool; 2],
+    pub slot: [u16; 2],
+    /// VFO-mode tones (channels::tone_code index), shift 0 off/1 +/2 -, offset index.
+    pub rx_tone: u8,
+    pub tx_tone: u8,
+    pub shift: u8,
+    pub offset_idx: u8,
+    /// FM broadcast, 0.1 MHz units, and four presets.
+    pub fm: u16,
+    pub fm_presets: [u16; 4],
     pub step_idx: u8,
     pub squelch: u8,
     pub power: Power,
@@ -52,6 +66,14 @@ impl Settings {
         vfo: [145_500_000, 433_500_000],
         active: 0,
         theme: 0,
+        mr: [false; 2],
+        slot: [1, 1],
+        rx_tone: 0,
+        tx_tone: 0,
+        shift: 0,
+        offset_idx: 1,
+        fm: 985,
+        fm_presets: [889, 924, 985, 1042],
         step_idx: 3,
         squelch: 3,
         power: Power::Low,
@@ -95,6 +117,17 @@ impl Settings {
         b[18..22].copy_from_slice(&self.vfo[1].to_le_bytes());
         b[22] = self.active;
         b[23] = self.theme;
+        b[24] = self.mr[0] as u8 | (self.mr[1] as u8) << 1;
+        b[25..27].copy_from_slice(&self.slot[0].to_le_bytes());
+        b[27..29].copy_from_slice(&self.slot[1].to_le_bytes());
+        b[29..31].copy_from_slice(&self.fm.to_le_bytes());
+        b[31] = self.rx_tone;
+        b[32] = self.tx_tone;
+        b[33] = self.shift;
+        b[34] = self.offset_idx;
+        for i in 0..4 {
+            b[35 + 2 * i..37 + 2 * i].copy_from_slice(&self.fm_presets[i].to_le_bytes());
+        }
         b
     }
 
@@ -104,7 +137,7 @@ impl Settings {
         }
         let d = Settings::DEFAULT;
         let cal = u16::from_le_bytes([b[16], b[17]]);
-        // v0.1 records end at byte 18; the rest reads as 0xFF -> defaults.
+        
         let fb = u32::from_le_bytes([b[18], b[19], b[20], b[21]]);
         Some(Settings {
             vfo: [
@@ -113,6 +146,29 @@ impl Settings {
             ],
             active: if b[22] == 1 { 1 } else { 0 },
             theme: if (b[23] as usize) < crate::ui::theme::THEMES.len() { b[23] } else { 0 },
+            mr: [b[24] & 1 != 0, b[24] & 2 != 0],
+            slot: [
+                u16::from_le_bytes([b[25], b[26]]).min(999),
+                u16::from_le_bytes([b[27], b[28]]).min(999),
+            ],
+            fm: {
+                let f = u16::from_le_bytes([b[29], b[30]]);
+                if (650..=1080).contains(&f) { f } else { d.fm }
+            },
+            rx_tone: if b[31] < crate::channels::TONE_CHOICES { b[31] } else { 0 },
+            tx_tone: if b[32] < crate::channels::TONE_CHOICES { b[32] } else { 0 },
+            shift: b[33].min(2),
+            offset_idx: if (b[34] as usize) < OFFSETS_KHZ.len() { b[34] } else { d.offset_idx },
+            fm_presets: {
+                let mut p = d.fm_presets;
+                for i in 0..4 {
+                    let f = u16::from_le_bytes([b[35 + 2 * i], b[36 + 2 * i]]);
+                    if (650..=1080).contains(&f) {
+                        p[i] = f;
+                    }
+                }
+                p
+            },
             step_idx: if (b[8] as usize) < STEPS_HZ.len() { b[8] } else { d.step_idx },
             squelch: b[9].min(9),
             power: match b[10] {
