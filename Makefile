@@ -7,7 +7,9 @@
 #   make dump-cal PORT=...  dump 4 KB calibration block (firmware must be running)
 #   make dump-nor PORT=...  two full 2 MB NOR passes in one session + compare
 PORT ?= /dev/ttyUSB0
-PY   ?= python3
+# Use the repo-local venv when it exists (created by `make setup`), else system python3.
+VENV := .venv
+PY   ?= $(if $(wildcard $(VENV)/bin/python),$(VENV)/bin/python,python3)
 FW   := firmware
 OUT  := build
 NAME := marex-5rh
@@ -21,7 +23,8 @@ all: $(OUT)/$(NAME).BF
 setup: $(WRAP)
 	cd $(FW) && rustup target add thumbv7em-none-eabi && rustup component add llvm-tools
 	cargo install cargo-binutils
-	$(PY) -m pip install -r requirements.txt
+	test -x $(VENV)/bin/python || python3 -m venv $(VENV)
+	$(VENV)/bin/python -m pip install -r requirements.txt
 
 $(WRAP): tools/wrap/main.c tools/wrap/encrypt.c tools/wrap/encrypt.h
 	$(MAKE) -C tools/wrap

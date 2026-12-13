@@ -14,8 +14,7 @@ Custom firmware for the Baofeng UV-5RH, NRF variant (AT32F421 MCU, FD6818B RF ch
 
 ## Build and flash
 ```sh
-python3 -m venv .venv && source .venv/bin/activate
-make setup
+make setup                        # also creates .venv with pyserial; make uses it automatically
 make                              # must end with ROUNDTRIP_OK
 make flash PORT=/dev/ttyUSB0      # radio in flash mode (side key + power on)
 ```
