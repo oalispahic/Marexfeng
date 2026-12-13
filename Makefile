@@ -1,26 +1,62 @@
-# Marex_5RH: tools-only Makefile (firmware target is added once the firmware base is in).
-#   make setup | make ping | make cps-ping | make flash BF=... | make dump-cal | make dump-nor   (PORT=/dev/ttyUSB0)
+# Marex_5RH
+#   make setup              one-time: Rust target/components, cargo-binutils, wrap tool, python deps
+#   make                    build firmware -> build/marex-5rh.bin -> wrap -> build/marex-5rh.BF (+ roundtrip check)
+#   make flash PORT=...     flash build/marex-5rh.BF via the stock bootloader (radio in flash mode!)
+#   make ping PORT=...      bootloader handshake only (PING_ARGS='--dtr 0 --rts 0')
+#   make cps-ping PORT=...  handshake with the running firmware's PC link
+#   make dump-cal PORT=...  dump 4 KB calibration block (firmware must be running)
+#   make dump-nor PORT=...  two full 2 MB NOR passes in one session + compare
 PORT ?= /dev/ttyUSB0
 PY   ?= python3
+FW   := firmware
+OUT  := build
+NAME := marex-5rh
 WRAP := tools/wrap/uv5rm-wrap-tool
-BF   ?= build/marex-5rh.BF
+APP_MAX := 61440
+BF   ?= $(OUT)/$(NAME).BF
 
-.PHONY: setup wrap-tool ping cps-ping flash dump-cal dump-nor
-setup: wrap-tool
+.PHONY: all setup ping cps-ping flash dump-cal dump-nor clean FORCE
+all: $(OUT)/$(NAME).BF
+
+setup: $(WRAP)
+	cd $(FW) && rustup target add thumbv7em-none-eabi && rustup component add llvm-tools
+	cargo install cargo-binutils
 	$(PY) -m pip install -r requirements.txt
-wrap-tool: $(WRAP)
+
 $(WRAP): tools/wrap/main.c tools/wrap/encrypt.c tools/wrap/encrypt.h
 	$(MAKE) -C tools/wrap
+
+$(OUT)/$(NAME).bin: FORCE
+	@mkdir -p $(OUT)
+	cd $(FW) && cargo build --release && cargo objcopy --release -- -O binary ../$(OUT)/$(NAME).bin
+	@$(PY) -c "import os,sys; n=os.path.getsize('$@'); print(f'app size: {n} / $(APP_MAX) bytes'); sys.exit(n > $(APP_MAX))" \
+	  || (echo 'ERROR: app image exceeds 60 KB application area'; exit 1)
+
+$(OUT)/$(NAME).BF: $(OUT)/$(NAME).bin $(WRAP)
+	$(WRAP) -m wrap -i $< -o $@ -f
+	@mkdir -p $(OUT)/check
+	$(PY) tools/unbf.py $(OUT)/check $@
+	@cmp $(OUT)/check/$(NAME).BF.r1.bin $< && echo 'ROUNDTRIP_OK: .BF decrypts back to the built binary'
+
 ping:
 	$(PY) tools/bl_ping.py $(PORT) $(PING_ARGS)
+
 cps-ping:
 	$(PY) tools/bl_ping.py $(PORT) --cps --wait 3 $(PING_ARGS)
-flash:
+
+flash: $(BF)
 	@echo "Radio must be in flash mode (hold side key + power on). Do not press PTT."
 	$(PY) tools/flash.py $(BF) $(PORT)
+
 dump-cal:
 	@mkdir -p dumps
 	$(PY) tools/dump_nor.py tools $(PORT) dumps/cal_F000.bin --start 0xF000 --len 0x1000
+
 dump-nor:
 	@mkdir -p dumps
 	$(PY) tools/dump_nor.py tools $(PORT) dumps/nor_a.bin dumps/nor_b.bin
+
+clean:
+	rm -rf $(OUT)
+	$(MAKE) -C tools/wrap clean
+	cd $(FW) && cargo clean
